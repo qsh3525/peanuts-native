@@ -41,7 +41,7 @@ class Wiring(unittest.TestCase):
         self.assertIn('pick("Frame generation", FrameGenChoice.labels(BuildConfig.NX_ZEROFG)', main, "Settings' row is a list, as the Upscaler's")
         self.assertIn('if (o[w] == FrameGenChoice.LSFG && Lsfg.find(this) == null) pickLosslessDll();', main, 'LSFG without a DLL opens the picker')
         self.assertIn('fgOptionsRow.view.setVisibility(BuildConfig.NX_LSFG && Lsfg.on(this)', main)
-        self.assertNotIn('Lossless.dll missing', main)
+        self.assertNotIn('lsfg-vk.dll missing', main)
         page = read(SRC / 'GameSettings.java')
         self.assertIn('choose(a, "Frame generation \\u00B7 " + g.name, FrameGenChoice.labels(BuildConfig.NX_ZEROFG)', page, "the game's own choice, Default first")
         self.assertIn('if (Lsfg.needsDll(a, g.titleId)) a.pickLosslessDll();', page)

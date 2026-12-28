@@ -186,7 +186,7 @@ headers (MIT, [third_party/fidelityfx-fsr1](../third_party/fidelityfx-fsr1/LICEN
 Super Resolution 3.1's upscaler passes from the FidelityFX SDK 1.1.4, compiled to SPIR-V (`engine/gfx/vk_android/fsr3/*.h`): Copyright (c) Advanced Micro Devices, Inc., under the MIT
 license in [third_party/fidelityfx-fsr3](../third_party/fidelityfx-fsr3/LICENSE.txt).
 
-Frame generation without `Lossless.dll` runs [ZeroFG](https://github.com/ZeroFGLabs/ZeroFG) by hy300leosquizz and the ZeroFG contributors, dual-licensed
+Frame generation without `lsfg-vk.dll` runs [ZeroFG](https://github.com/ZeroFGLabs/ZeroFG) by hy300leosquizz and the ZeroFG contributors, dual-licensed
 Apache-2.0 or GPL-2.0-or-later and used here under Apache-2.0. It is shipped unmodified in [third_party/zerofg](../third_party/zerofg/PEANUTS.md) with both license
 texts ([LICENSE](../third_party/zerofg/LICENSE), [LICENSE-GPL-2.0](../third_party/zerofg/LICENSE-GPL-2.0)), and the APK carries the Apache-2.0 text in
 `assets/licenses/zerofg-Apache-2.0.txt`; ZeroFG has no NOTICE file. Its notice, as its
@@ -203,7 +203,7 @@ Local changes: none
 
 Thanks to them.
 
-`Lossless.dll` belongs to Lossless Scaling (proprietary, sold separately). It is never in this repository or in an APK: the user supplies their own copy, which the
+`lsfg-vk.dll` belongs to Lossless Scaling (proprietary, sold separately). It is never in this repository or in an APK: the user supplies their own copy, which the
 launcher finds on the phone or lets the user pick, and copies into the app's private files.
 
 Custom GPU drivers are never in this repository or in an APK either. The launcher's **Download…** (`DriverFetch.java`) fetches a driver zip only when the user

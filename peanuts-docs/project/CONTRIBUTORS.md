@@ -548,7 +548,7 @@ Everyone who brought code, games and tools to Peanuts Native, with what they mad
 
 ### [vfvx001](https://github.com/vfvx001)
 
-- **Graphics:** ZeroFG as a second frame generator, so frame generation runs without a Lossless.dll. (#3048)
+- **Graphics:** ZeroFG as a second frame generator, so frame generation runs without a lsfg-vk.dll. (#3048)
 
 ### [SennNova](https://github.com/SennNova)
 

@@ -6,18 +6,27 @@
 
 // Lossless Scaling frame generation (LSFG) for the Vulkan replay, ported to C for Banana Native from Eden (src/video_core/frame_gen, src/video_core/renderer_vulkan/present/
 // frame_gen*, lsfg_*), which builds on lsfg-vk. This folder is GPL-3.0-or-later (LICENSE.md here); an APK built with it (NX_LSFG, the default) is GPL-3.0-or-later as a whole.
-// The shaders come from the user's own Lossless.dll at run time: never bundled.
+// The shaders come from the user's own lsfg-vk.dll at run time: never bundled.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
 
 // ---------- The DLL (lsfg_dll.c) ----------
-enum { LSFG_OK, LSFG_NOT_INSTALLED, LSFG_UNREADABLE, LSFG_NOT_PE, LSFG_MISSING_SHADERS, LSFG_TRANSLATION_FAILED };
-enum { LSFG_SH_MIPMAPS = 255, LSFG_SH_GENERATE = 256, LSFG_NATIVE_FP16_OFFSET = 49, LSFG_NMODULES = 25 };
-// The performance shader set (the only one Eden uses): alpha 290..293, beta 298..302, gamma 280, 282..285, delta 280, 286..289, 281, 294..297
+enum { LSFG_OK, LSFG_NOT_INSTALLED, LSFG_UNREADABLE, LSFG_NOT_PE, LSFG_MISSING_SHADERS };
+// Eden's PerformanceShader IDs: MIPMAPS, GENERATE, then GAMMA, DELTA_MOTION, ALPHA, DELTA_DETAIL and BETA stages, as carried by lsfg-vk.dll (PE 3.3.0.0)
+enum {
+    LSFG_SH_MIPMAPS = 0,
+    LSFG_SH_GENERATE = 1,
+    LSFG_SH_GAMMA = 75,          // 75..79
+    LSFG_SH_DELTA_MOTION = 80,   // 80..84
+    LSFG_SH_ALPHA = 85,          // 85..88
+    LSFG_SH_DELTA_DETAIL = 89,   // 89..93
+    LSFG_SH_BETA = 94,           // 94..98
+    LSFG_NMODULES = 26
+};
 typedef struct { uint32_t id, nwords; uint32_t *words; } lsfg_module;
 typedef struct { int n; lsfg_module m[LSFG_NMODULES]; } lsfg_modules;
-int lsfg_dll_load(const char *path, lsfg_modules *out);   // LSFG_OK: out holds the 25 modules, bindings renumbered (lsfg_modules_free)
+int lsfg_dll_load(const char *path, lsfg_modules *out);   // LSFG_OK: out holds the 26 modules as they are in lsfg-vk.dll (lsfg_modules_free)
 void lsfg_modules_free(lsfg_modules *m);
 const lsfg_module *lsfg_module_get(const lsfg_modules *m, uint32_t id);
 const char *lsfg_status_name(int status);
@@ -39,15 +48,16 @@ void lsfg_pacer_reset(lsfg_pacer *p);
 
 // ---------- The chain (lsfg_chain.c), Vulkan; needs the replay's device (vka.h) ----------
 #ifdef VK_VERSION_1_0
-enum { LSFG_MAX_GENERATIONS = 3, LSFG_GENERATION_SLOTS = LSFG_MAX_GENERATIONS * (LSFG_MAX_GENERATIONS + 1) / 2 };
+enum { LSFG_MAX_GENERATIONS = 3, LSFG_GENERATION_SLOTS = LSFG_MAX_GENERATIONS * (LSFG_MAX_GENERATIONS + 1) / 2, LSFG_DBG_MAX = 34 };
 typedef struct lsfg_chain lsfg_chain;
 // The chain for frames of extent ext (RGBA8 UNORM inputs); flow_scale 0.25..1 is the optical flow's resolution. outs[g] are the images generation g writes (storage, RGBA8)
 lsfg_chain *lsfg_chain_new(const lsfg_modules *mods, VkExtent2D ext, float flow_scale, VkImage outs[LSFG_MAX_GENERATIONS], VkImageView out_views[LSFG_MAX_GENERATIONS]);
 void lsfg_chain_free(lsfg_chain *c);   // the GPU must be done with it
-VkImage lsfg_chain_input(lsfg_chain *c, uint64_t count);   // the image game frame count is copied into (GENERAL layout)
+void lsfg_chain_prepare(lsfg_chain *c, VkCommandBuffer cb);   // once, before the first copy into the input: chain images to GENERAL
+VkImage lsfg_chain_input(lsfg_chain *c, uint64_t count, uint32_t *layer);   // the image and array layer game frame count is copied into (GENERAL layout)
 void lsfg_chain_shared(lsfg_chain *c, VkCommandBuffer cb, uint64_t count);                            // after the copy: mipmaps, alpha, beta of frame count
 void lsfg_chain_generate(lsfg_chain *c, VkCommandBuffer cb, uint64_t count, size_t ngen, size_t gen);  // generation gen of ngen between frames count - 1 and count, into outs[gen]
-// Diagnostics (DM_LSFG_DUMP, vka_framegen.c): the chain's images worth looking at, in GENERAL layout: the inputs, the flow input, the motion fields. The count returned
-typedef struct { VkImage img; VkExtent2D ext; VkFormat fmt; const char *name; } lsfg_dbg_img;
+// Diagnostics (DM_LSFG_DUMP, vka_framegen.c): the chain's images worth looking at, in GENERAL layout, at layer 0: inputs, flow mips, history, beta, motion fields
+typedef struct { VkImage img; VkExtent2D ext; VkFormat fmt; const char *name; uint32_t layer; } lsfg_dbg_img;
 int lsfg_chain_debug_images(lsfg_chain *c, lsfg_dbg_img *out, int max);
 #endif

@@ -3,7 +3,7 @@
 // passes run, and the generated frames between the previous game frame and this one are written to images of their own, which the present shows before the game frame,
 // each held for an equal share of the game's measured frame interval (display timing). The work is one command buffer per game frame on the replay's queue: it waits for the
 // frame's own timeline value as the present does, and the presents after it read the outputs in queue order behind a full barrier. Off by default; the user's own
-// Lossless.dll (the launcher finds it and passes DM_LSFG_DLL) is read once. Without NX_LSFG (a build without the GPL folder) every call reports "not in this build".
+// lsfg-vk.dll (the launcher finds it and passes DM_LSFG_DLL) is read once. Without NX_LSFG (a build without the GPL folder) every call reports "not in this build".
 // Settings: DM_LSFG=1, DM_LSFG_MULT=2..4, DM_LSFG_TARGET=0|fps, DM_LSFG_FLOW=0 (auto: the optical flow at the game's own resolution) or 25..100 (%), changed while running by
 // nxhost_framegen_set (the launcher's in-game settings). What makes the generated frames is a backend (vka_fg_backend.h, picked once by DM_FG_BACKEND); the rest is shared
 #include "vka.h"
@@ -88,13 +88,12 @@ void nxhost_framegen_backend_set(const char *name) {
 static double mono_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 static void unavailable(const char *why, const char *a) { F.state = -1; atomic_store(&g_backend, -1); reason(why, a); atomic_store(&g_state, -1); VRED("frame generation unavailable: %s", g_reason); }
 
-// The device must have what the shaders use (Float16, StorageImageExtendedFormats, StorageImageWriteWithoutFormat), null descriptors, and storage images of the chain's formats
+// The device must have what the shaders use: Float16, StorageImageExtendedFormats (the R8 storage images), and storage images of the chain's formats
 static const char *device_miss(void) {
     VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f12};
     vk.vkGetPhysicalDeviceFeatures2(V.pd, &f2);
-    const char *miss = !f12.shaderFloat16 ? "shaderFloat16" : !f2.features.shaderStorageImageExtendedFormats ? "shaderStorageImageExtendedFormats"
-                     : !f2.features.shaderStorageImageWriteWithoutFormat ? "shaderStorageImageWriteWithoutFormat" : !V.null_desc ? "null descriptors (robustness2)" : NULL;
+    const char *miss = !f12.shaderFloat16 ? "shaderFloat16" : !f2.features.shaderStorageImageExtendedFormats ? "shaderStorageImageExtendedFormats" : NULL;
     VkFormat fmts[3] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT};
     for (int i = 0; i < 3 && !miss; i++) {
         VkFormatProperties fp; vk.vkGetPhysicalDeviceFormatProperties(V.pd, fmts[i], &fp);
@@ -103,14 +102,14 @@ static const char *device_miss(void) {
     return miss;
 }
 
-// ---------- LSFG, the backend that reads the player's Lossless.dll ----------
+// ---------- LSFG, the backend that reads the player's lsfg-vk.dll ----------
 static struct { lsfg_modules mods; lsfg_chain *chain; int loaded; } L;
 static int lsfg_load(char *why, int n) {
     const char *miss = device_miss();
     if (miss) { snprintf(why, (size_t)n, "the GPU lacks %s", miss); return 0; }
     if (L.loaded) return 1;   // picked again in the same run (a switch back from ZeroFG in game): the DLL's modules are still here
     const char *path = getenv("DM_LSFG_DLL");
-    if (!path || !*path) { snprintf(why, (size_t)n, "%s", "no Lossless.dll (the launcher looks in Documents/Emulation/bios, Switch2 and the app's files; or pick it in the launcher)"); return 0; }
+    if (!path || !*path) { snprintf(why, (size_t)n, "%s", "no lsfg-vk.dll (the launcher looks in Documents/Emulation/bios, Switch2 and the app's files; or pick it in the launcher)"); return 0; }
     uint64_t t0 = now_ns();
     int r = lsfg_dll_load(path, &L.mods);
     if (r) { snprintf(why, (size_t)n, "%s: %s", path, lsfg_status_name(r)); return 0; }
@@ -127,7 +126,8 @@ static int lsfg_build(VkExtent2D e, int flow, vka_img *const outs[LSFG_MAX_GENER
     VLOG("frame generation: chain for %ux%u made in %.1f ms", e.width, e.height, (now_ns() - t0) / 1e6);
     return 1;
 }
-static VkImage lsfg_input(uint64_t count) { return lsfg_chain_input(L.chain, count); }
+static VkImage lsfg_input(uint64_t count, uint32_t *layer) { return lsfg_chain_input(L.chain, count, layer); }
+static void lsfg_begin(VkCommandBuffer cb) { if (L.chain) lsfg_chain_prepare(L.chain, cb); }
 static size_t lsfg_record(VkCommandBuffer cb, unsigned slot, uint64_t count, int warm, size_t ng) {
     (void)slot;
     if (warm) lsfg_chain_shared(L.chain, cb, count);
@@ -136,7 +136,7 @@ static size_t lsfg_record(VkCommandBuffer cb, unsigned slot, uint64_t count, int
 }
 static void lsfg_free(void) { lsfg_chain_free(L.chain); L.chain = NULL; }
 static int lsfg_debug(lsfg_dbg_img *out, int max) { return lsfg_chain_debug_images(L.chain, out, max); }
-static const vka_fg_backend LSFG = {"lsfg", NFG, 1, lsfg_load, lsfg_build, NULL, lsfg_input, lsfg_record, lsfg_free, lsfg_debug};
+static const vka_fg_backend LSFG = {"lsfg", NFG, 1, lsfg_load, lsfg_build, lsfg_begin, lsfg_input, lsfg_record, lsfg_free, lsfg_debug};
 
 // The backend, picked once when frame generation first runs (DM_FG_BACKEND, vka_fg_backend.h); one log line says which and why
 #ifdef NX_ZEROFG
@@ -163,7 +163,7 @@ static int load(void) {
         why[i][0] = 0;
         if (!b->load(why[i], (int)sizeof why[i])) continue;
         if (ask == VKA_FG_ASK_LSFG || ask == VKA_FG_ASK_ZEROFG) VLOG("frame generation: %s (DM_FG_BACKEND=%s)", b->name, e);
-        else if (!i) VLOG("frame generation: %s (auto: %s)", b->name, order[i] == VKA_FG_LSFG ? "Lossless.dll loaded" : "LSFG is not in this build");
+        else if (!i) VLOG("frame generation: %s (auto: %s)", b->name, order[i] == VKA_FG_LSFG ? "lsfg-vk.dll loaded" : "LSFG is not in this build");
         else VLOG("frame generation: %s (auto: %s not available: %s)", b->name, BACKENDS[order[0]]->name, why[0]);
         F.be = b; F.state = 1; atomic_store(&g_backend, order[i]);
         return 1;
@@ -252,9 +252,10 @@ static float half_f(uint16_t h) {
     return s ? -v : v;
 }
 static void fg_dump(unsigned k, uint64_t count, size_t ng) {
-    lsfg_dbg_img im[16]; int n = F.be->debug_images ? F.be->debug_images(im, 12) : 0;   // (none: the generated frames only)
-    for (size_t g = 0; g < ng && n < 16; g++) { static const char *gn[3] = {"gen0", "gen1", "gen2"}; im[n++] = (lsfg_dbg_img){F.out[g]->img, F.ext, VK_FORMAT_R8G8B8A8_UNORM, gn[g]}; }
-    VkDeviceSize off[16], tot = 0;
+    enum { FG_DBG_MAX = LSFG_DBG_MAX + LSFG_MAX_GENERATIONS };
+    lsfg_dbg_img im[FG_DBG_MAX]; int n = F.be->debug_images ? F.be->debug_images(im, LSFG_DBG_MAX) : 0;   // (none: the generated frames only)
+    for (size_t g = 0; g < ng && n < FG_DBG_MAX; g++) { static const char *gn[3] = {"gen0", "gen1", "gen2"}; im[n++] = (lsfg_dbg_img){F.out[g]->img, F.ext, VK_FORMAT_R8G8B8A8_UNORM, gn[g], 0}; }
+    VkDeviceSize off[FG_DBG_MAX], tot = 0;
     for (int i = 0; i < n; i++) { int bpp = im[i].fmt == VK_FORMAT_R8_UNORM ? 1 : im[i].fmt == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4; off[i] = tot; tot += ((VkDeviceSize)im[i].ext.width * im[i].ext.height * bpp + 255) & ~(VkDeviceSize)255; }
     vk.vkWaitForFences(V.dev, 1, &F.fr[k].fence, VK_TRUE, 2000000000ull);
     VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; void *map = NULL; VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fe = VK_NULL_HANDLE;
@@ -276,15 +277,27 @@ static void fg_dump(unsigned k, uint64_t count, size_t ng) {
     if (!r) {
         VkCommandBufferBeginInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         vk.vkBeginCommandBuffer(cb, &cbi); vka_barrier(cb);
-        for (int i = 0; i < n; i++) { VkBufferImageCopy c = {off[i], 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {im[i].ext.width, im[i].ext.height, 1}}; vk.vkCmdCopyImageToBuffer(cb, im[i].img, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &c); }
+        VkImageMemoryBarrier rb[FG_DBG_MAX], wb[FG_DBG_MAX];
+        for (int i = 0; i < n; i++) {
+            rb[i] = (VkImageMemoryBarrier){VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = im[i].img,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS}};
+            wb[i] = (VkImageMemoryBarrier){VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = 0, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = im[i].img,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS}};
+        }
+        if (n) vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, (uint32_t)n, rb);
+        for (int i = 0; i < n; i++) { VkBufferImageCopy c = {off[i], 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, im[i].layer, 1}, {0, 0, 0}, {im[i].ext.width, im[i].ext.height, 1}}; vk.vkCmdCopyImageToBuffer(cb, im[i].img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &c); }
         VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
-        vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, (uint32_t)n, wb);
         vk.vkEndCommandBuffer(cb);
         VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
         pthread_mutex_lock(&V.qmu); r = vk.vkQueueSubmit(V.q, 1, &si, fe); pthread_mutex_unlock(&V.qmu);
         if (!r) r = vk.vkWaitForFences(V.dev, 1, &fe, VK_TRUE, 2000000000ull);
     }
-    char line[600]; int o = snprintf(line, sizeof line, "frame generation: dump of game frame %llu (%zu generated, %ux%u, flow %d%%):", (unsigned long long)count, ng, F.ext.width, F.ext.height, F.flow);
+    char line[4096]; int o = snprintf(line, sizeof line, "frame generation: dump of game frame %llu (%zu generated, %ux%u, flow %d%%):", (unsigned long long)count, ng, F.ext.width, F.ext.height, F.flow);
     for (int i = 0; !r && i < n; i++) {
         int w = (int)im[i].ext.width, h = (int)im[i].ext.height; uint8_t *rgb = malloc((size_t)w * h * 3); if (!rgb) break;
         const uint8_t *s = (const uint8_t *)map + off[i]; float mx[3] = {0, 0, 0};
@@ -402,12 +415,13 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
     vk.vkBeginCommandBuffer(cb, &bi);
     vka_barrier(cb);   // the replay's writes to the window texture, and the presents still reading the outputs (earlier submissions)
     if (F.be->begin) F.be->begin(cb);
+    uint32_t in_layer = 0; VkImage in_img = F.be->input(count, &in_layer);
     if (wv) {   // the same rectangle as the blit (1:1, no flip), without the read in the image's format
-        VkImageCopy c = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {cx, cy, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {(uint32_t)cw, (uint32_t)ch, 1}};
-        vk.vkCmdCopyImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, F.be->input(count), VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        VkImageCopy c = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {cx, cy, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, in_layer, 1}, {0, 0, 0}, {(uint32_t)cw, (uint32_t)ch, 1}};
+        vk.vkCmdCopyImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, in_img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
     } else {
-        VkImageBlit b = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{cx, cy, 0}, {cx + cw, cy + ch, 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {cw, ch, 1}}};
-        vk.vkCmdBlitImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, F.be->input(count), VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_NEAREST);
+        VkImageBlit b = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{cx, cy, 0}, {cx + cw, cy + ch, 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, in_layer, 1}, {{0, 0, 0}, {cw, ch, 1}}};
+        vk.vkCmdBlitImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, in_img, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_NEAREST);
     }
     ng = F.be->record(cb, k, count, warm, ng);   // the generated frames into F.out[0..ng): fewer when the backend could not record them
     vka_barrier(cb);   // the outputs for the presents after this

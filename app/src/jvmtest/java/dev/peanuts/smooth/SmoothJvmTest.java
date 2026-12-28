@@ -59,18 +59,18 @@ public final class SmoothJvmTest {
         eq("Now: paused. At 60 Hz the screen has no room for extra frames.", PlayerWords.frameGen("2 on, the display runs at 60 Hz: no refresh left for a generated frame"));
         eq("Now: off.", PlayerWords.frameGen("0 off"));
         eq("Now: not running yet.", PlayerWords.frameGen("0 "));
-        eq("Now: needs your Lossless.dll. Pick it in Settings › Graphics › Frame generation.",
-                PlayerWords.frameGen("-1 no Lossless.dll (the launcher looks in Documents/Emulation/bios, Switch2 and the app's files; or pick it in the launcher)"));
+        eq("Now: needs your lsfg-vk.dll. Pick it in Settings › Graphics › Frame generation.",
+                PlayerWords.frameGen("-1 no lsfg-vk.dll (the launcher looks in Documents/Emulation/bios, Switch2 and the app's files; or pick it in the launcher)"));
         eq("Now: this phone's GPU cannot run it.", PlayerWords.frameGen("-1 the GPU lacks shaderFloat16"));
-        eq("Now: your Lossless.dll could not be read. Pick it again in Settings.", PlayerWords.frameGen("-1 /storage/emulated/0/Lossless.dll: bad header"));
+        eq("Now: your lsfg-vk.dll could not be read. Pick it again in Settings.", PlayerWords.frameGen("-1 /storage/emulated/0/lsfg-vk.dll: bad header"));
         eq("Now: could not start. Share log has the details.", PlayerWords.frameGen("-1 the frame generation chain could not be made (see the [RED] lines)"));
         eq("Now: not in this version of the app.", PlayerWords.frameGen("-1 not in this build (built without NX_LSFG)"));
         eq("Now: not in this version of the app.", PlayerWords.frameGen("-2 not in this host"));
         // two generators (vka_framegen.c load): ZeroFG's reasons, a generator chosen that the build lacks, and auto with neither able to run (ZeroFG's reason counts)
         eq("Now: this phone's GPU cannot run it.", PlayerWords.frameGen("-1 the GPU lacks synchronization2 (ZeroFG)"));
         eq("Now: not in this version of the app.", PlayerWords.frameGen("-1 DM_FG_BACKEND=zerofg: not in this build"));
-        eq("Now: this phone's GPU cannot run it.", PlayerWords.frameGen("-1 lsfg: no Lossless.dll (the launcher looks in Documents/Emulation/bios, Switch2 and the app's files; or pick it in the launcher); zerofg: the GPU lacks Vulkan 1.3 (ZeroFG)"));
-        eq("Now: could not start. Share log has the details.", PlayerWords.frameGen("-1 lsfg: /storage/emulated/0/Lossless.dll: bad header; zerofg: something new"));
+        eq("Now: this phone's GPU cannot run it.", PlayerWords.frameGen("-1 lsfg: no lsfg-vk.dll (the launcher looks in Documents/Emulation/bios, Switch2 and the app's files; or pick it in the launcher); zerofg: the GPU lacks Vulkan 1.3 (ZeroFG)"));
+        eq("Now: could not start. Share log has the details.", PlayerWords.frameGen("-1 lsfg: /storage/emulated/0/lsfg-vk.dll: bad header; zerofg: something new"));
         eq(null, PlayerWords.frameGen("3 something new"));   // a state it does not know: the menu keeps its own line
         eq(null, PlayerWords.frameGen(null));
 

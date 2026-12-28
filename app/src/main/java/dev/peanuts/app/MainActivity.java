@@ -1229,8 +1229,8 @@ public final class MainActivity extends Activity {
         }
         if (request == PICK_DLL) {
             String err = Lsfg.install(this, data.getData());
-            dev.peanuts.ui.Toasts.makeText(this, err == null ? "Lossless.dll installed" : "Lossless.dll not installed: " + err, Toast.LENGTH_LONG).show();
-            refreshSettings();   // Frame generation's row: no more "needs your Lossless.dll"
+            dev.peanuts.ui.Toasts.makeText(this, err == null ? "lsfg-vk.dll installed" : "lsfg-vk.dll not installed: " + err, Toast.LENGTH_LONG).show();
+            refreshSettings();   // Frame generation's row: no more "needs your lsfg-vk.dll"
             if (settingsGame != null) gameSettingsAgain();   // the game page's row too, when it was picked from there
             return;
         }
@@ -1796,7 +1796,7 @@ public final class MainActivity extends Activity {
                 .setNegativeButton("Cancel", null).show();
     }
 
-    /** Frame generation's options for every game (Lsfg.optionRows: target, multiplier, LSFG's motion estimation), what the chosen generator needs, and the Lossless.dll found
+    /** Frame generation's options for every game (Lsfg.optionRows: target, multiplier, LSFG's motion estimation), what the chosen generator needs, and the lsfg-vk.dll found
      *  (or a manual pick when it is in none of the known places) */
     private void frameGen() {
         dev.peanuts.ui.Sheet.Body box = new dev.peanuts.ui.Sheet.Body(this);
@@ -1804,12 +1804,12 @@ public final class MainActivity extends Activity {
         String status = Lsfg.choice(this) == FrameGenChoice.ZEROFG ? "ZeroFG is built in and needs no file."
                 : Lsfg.note + (dll != null ? "" : ". Put it in Documents/Emulation/bios or Switch2, or pick it.");
         Lsfg.optionRows(this, box, status);
-        box.group(Ui.small(this, "LSFG is ported from Eden (GPL-3.0-or-later) and uses your own Lossless.dll, which is never part of the app. ZeroFG by hy300leosquizz and the ZeroFG contributors (Apache-2.0)."));
+        box.group(Ui.small(this, "LSFG is ported from Eden (GPL-3.0-or-later) and uses your own lsfg-vk.dll, which is never part of the app. ZeroFG by hy300leosquizz and the ZeroFG contributors (Apache-2.0)."));
         Ui.sheet(this, "Frame generation options", box).setPositiveButton("Done", null).setOnDismissListener(d -> refreshSettings())
-                .setNeutralButton("Pick Lossless.dll", (d, w) -> pickLosslessDll()).show();
+                .setNeutralButton("Pick lsfg-vk.dll", (d, w) -> pickLosslessDll()).show();
     }
 
-    /** The system's file picker for Lossless.dll (onActivityResult: Lsfg.install); Settings' and a game page's LSFG choice open it when no DLL is found */
+    /** The system's file picker for lsfg-vk.dll (onActivityResult: Lsfg.install); Settings' and a game page's LSFG choice open it when no DLL is found */
     void pickLosslessDll() {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
         startActivityForResult(i, PICK_DLL);

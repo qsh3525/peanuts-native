@@ -9,7 +9,7 @@ The rest of nxnative is MIT ([LICENSE](../../../../LICENSE)). The Android host l
 `libnxhost.so` or APK built with them is a combined work under GPL-3.0-or-later as a whole; see [app/NOTICE.md](../../../../app/NOTICE.md). Built with
 `-DNX_LSFG=OFF` (Gradle `-PnxLsfg=false`), none of this folder is in it.
 
-The shaders are not here and never are: they are read at run time from the user's own copy of `Lossless.dll` (Lossless Scaling, proprietary), which is not part of
+The shaders are not here and never are: they are read at run time from the user's own copy of `lsfg-vk.dll` (Lossless Scaling, proprietary), which is not part of
 this repository or of any APK.
 
 | File | From Eden |

@@ -34,11 +34,11 @@ static void order(void) {
     CHECK(!strcmp(order_of("lsfg", 1, 0), "lsfg"), "%s", order_of("lsfg", 1, 0));
     CHECK(!strcmp(order_of("bogus", 1, 0), "lsfg"), "an unknown value is auto");
     CHECK(!strcmp(order_of("zerofg", 1, 0), ""), "zerofg asked for in a build without it: nothing");
-    // both: auto is LSFG when its Lossless.dll loads, else ZeroFG; a name is only that one
+    // both: auto is LSFG when its lsfg-vk.dll loads, else ZeroFG; a name is only that one
     CHECK(!strcmp(order_of(NULL, 1, 1), "lsfg,zerofg"), "%s", order_of(NULL, 1, 1));
     CHECK(!strcmp(order_of("auto", 1, 1), "lsfg,zerofg"), "%s", order_of("auto", 1, 1));
     CHECK(!strcmp(order_of("lsfg", 1, 1), "lsfg"), "lsfg asked for: never ZeroFG instead");
-    CHECK(!strcmp(order_of("zerofg", 1, 1), "zerofg"), "zerofg asked for: never LSFG, no Lossless.dll read");
+    CHECK(!strcmp(order_of("zerofg", 1, 1), "zerofg"), "zerofg asked for: never LSFG, no lsfg-vk.dll read");
     // ZeroFG only
     CHECK(!strcmp(order_of(NULL, 0, 1), "zerofg"), "%s", order_of(NULL, 0, 1));
     CHECK(!strcmp(order_of("lsfg", 0, 1), ""), "lsfg asked for in a build without it: nothing");
@@ -55,7 +55,7 @@ static void live_switch(void) {
     CHECK(vka_fg_backend_switch(VKA_FG_ASK_LSFG, VKA_FG_ASK_ZEROFG), "ZeroFG to LSFG");
     CHECK(vka_fg_backend_switch(VKA_FG_ASK_LSFG, VKA_FG_ASK_AUTO), "auto at the start, LSFG asked for by name");
     CHECK(!vka_fg_backend_switch(VKA_FG_ASK_UNKNOWN, VKA_FG_ASK_LSFG), "an unknown value never switches");
-    // LSFG failed (no Lossless.dll), then Off: the failure is forgotten (state 0: off, and the next on loads again); a ready backend stays loaded
+    // LSFG failed (no lsfg-vk.dll), then Off: the failure is forgotten (state 0: off, and the next on loads again); a ready backend stays loaded
     CHECK(vka_fg_state_when_off(-1) == 0, "fail -> off: not tried again yet");
     CHECK(vka_fg_state_when_off(0) == 0, "never tried stays so");
     CHECK(vka_fg_state_when_off(1) == 1, "a loaded backend stays loaded while off");

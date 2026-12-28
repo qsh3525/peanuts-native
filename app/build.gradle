@@ -48,6 +48,14 @@ def nxMinSdk = (providers.gradleProperty('nxMinSdk').getOrElse('31') as int)
 if (nxMinSdk < 31 || nxMinSdk > 33) throw new GradleException("nxMinSdk must be 31, 32 or 33, not $nxMinSdk")
 def nxAppId = providers.gradleProperty('nxAppId').getOrElse(nxApp)   // -PnxAppId=<suffix> (with -PnxApp=peanuts) installs a development build beside the Peanuts Native app, with its own data
 if (nxAppId && !(nxAppId ==~ /[a-z][a-z0-9]*/)) throw new GradleException("nxAppId must be lower-case letters and digits, not $nxAppId")
+// A GitHub workflow's A/B APK test build installs beside the player's app, never over it: a non-release APK build of the Peanuts app from GitHub Actions must give its own
+// package suffix with -PnxAppId=<suffix> (dev.nxnative.android.<suffix>). The release (-PnxRelease=true) keeps its identity.
+def nxApkTask = gradle.startParameter.taskNames.any { String t ->
+    def name = t.tokenize(':').last()?.toLowerCase(java.util.Locale.ROOT)
+    name == 'apk' || (name != null && name.startsWith('assemble'))
+}
+if (nxApkTask && !nxRelease && (nxAppId == '' || nxAppId == 'peanuts') && providers.environmentVariable('GITHUB_ACTIONS').getOrElse('') == 'true')
+    throw new GradleException('A GitHub workflow A/B APK test build must pass -PnxAppId=<suffix> so its package name differs from the Peanuts Native app')
 // the release is "Peanuts Native" without -PnxLabel (0.1.11's first APK said "Banana Native peanuts"); any other build of the app "Peanuts Native dev",
 // one beside it "Peanuts Native <its -PnxAppId>" (-PnxAppId=peanutstest: "Peanuts Native peanutstest"), another test app "Peanuts Native <its -PnxApp>"
 def nxLabel = providers.gradleProperty('nxLabel').getOrElse(nxRelease ? 'Peanuts Native' : nxApp ? "Peanuts Native ${nxAppId == 'peanuts' ? 'dev' : nxAppId}" : '')
@@ -64,7 +72,7 @@ def peanutsVersion = providers.gradleProperty('nxVersion').getOrElse(peanutsVers
 def nxPeanutsId = nxApp == 'peanuts' ? "peanuts-native-${peanutsVersion}" + (nxRelease ? '' : '-dev') : ''
 // Lossless Scaling frame generation (GPL-3.0-or-later, engine/gfx/vk_android/lsfg): in by default, which makes the APK GPL-3.0-or-later; -PnxLsfg=false builds without it (the packer's libdmsh_xlate.so is GPL-3.0-or-later too: app/NOTICE.md)
 def nxLsfg = providers.gradleProperty('nxLsfg').getOrElse('true') != 'false'
-// ZeroFG frame generation (third_party/zerofg, Apache-2.0): in by default, the frame generator when there is no Lossless.dll (DM_FG_BACKEND); -PnxZerofg=false builds without it.
+// ZeroFG frame generation (third_party/zerofg, Apache-2.0): in by default, the frame generator when there is no lsfg-vk.dll (DM_FG_BACKEND); -PnxZerofg=false builds without it.
 // It needs LSFG's pacer, so -PnxLsfg=false leaves it out too (app/host/CMakeLists.txt)
 def nxZerofg = nxLsfg && providers.gradleProperty('nxZerofg').getOrElse('true') != 'false'
 // Preparing the game on the phone (app/README.md, "Build the APK"): "+ Add game" on a dump without a usable pack offers Prepare, which runs PackService (a foreground service
@@ -503,7 +511,7 @@ android {
         buildConfigField 'boolean', 'NX_SITE_LINK', "$nxSiteLink"   // see nxSiteLink above
         buildConfigField 'String', 'NX_SITE_URL', "\"$nxSiteUrl\""
         buildConfigField 'boolean', 'NX_LSFG', "$nxLsfg"
-        buildConfigField 'boolean', 'NX_ZEROFG', "$nxZerofg"   // ZeroFG is built in: frame generation runs without a Lossless.dll (see nxZerofg above)
+        buildConfigField 'boolean', 'NX_ZEROFG', "$nxZerofg"   // ZeroFG is built in: frame generation runs without a lsfg-vk.dll (see nxZerofg above)
         buildConfigField 'boolean', 'NX_RELEASE', "$nxRelease"   // the Peanuts Native release (adb control is off by default in it, as in a play build: Prefs.adbControl)
         // The shader library the host loads: <pack>/shaders/v-<DMSH_VK_CHAIN>/dmsh_vk.lib (vka_shader.c); the launcher checks a pack has it before starting the game
         buildConfigField 'String', 'NX_DMSH_CHAIN', "\"${defineOf('engine/gfx/nvn/dmsh_chain.h', 'DMSH_CHAIN')}\""

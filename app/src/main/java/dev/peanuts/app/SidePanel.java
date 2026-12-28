@@ -668,7 +668,7 @@ final class SidePanel extends FrameLayout {
         int cur = Lsfg.choice(act, g), at = 0;
         for (int i = 0; i < kinds.length; i++) { names[i] = FrameGenChoice.name(kinds[i]); if (kinds[i] == cur) at = i; }
         k.section("Frame generation");
-        fgRow = k.choice(ID_FG, "frame-gen", "Method", "Adds frames between the game's own. LSFG needs your Lossless.dll.", names, at, i -> { Lsfg.choice(act, g, kinds[i]); Lsfg.push(act, g); restyle(ID_FG); });
+        fgRow = k.choice(ID_FG, "frame-gen", "Method", "Adds frames between the game's own. LSFG needs your lsfg-vk.dll.", names, at, i -> { Lsfg.choice(act, g, kinds[i]); Lsfg.push(act, g); restyle(ID_FG); });
         if (cur == FrameGenChoice.OFF) return;
         java.util.function.Consumer<Runnable> set = r -> { r.run(); Lsfg.push(act, g); refresh(); };
         int target = Lsfg.target(act);

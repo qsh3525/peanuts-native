@@ -1,4 +1,4 @@
-"""ZeroFG (third_party/zerofg), the frame generation engine used when there is no Lossless.dll: vendored unmodified from ZeroFG 1.3.0.
+"""ZeroFG (third_party/zerofg), the frame generation engine used when there is no lsfg-vk.dll: vendored unmodified from ZeroFG 1.3.0.
 ZEROFG.sha256 names the upstream commit and every file's SHA-256; a file changed, added or taken away fails here, so a change comes as a
 version bump (third_party/zerofg/PEANUTS.md). Both license texts stay as shipped, and app/NOTICE.md credits it under the license chosen."""
 import hashlib

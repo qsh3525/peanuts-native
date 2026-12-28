@@ -8,7 +8,7 @@ import java.util.Map;
 /**
  * Frame generation's choice (Off, ZeroFG, LSFG) in plain Java, so that the JVM test reads it (app/src/jvmtest's FrameGenChoiceJvmTest): the stored values, the words,
  * the host's switches for each, and the move from the older on / off switch. Lsfg keeps the preferences and the rows. ZeroFG needs nothing; LSFG needs the player's own
- * Lossless.dll and is never replaced by ZeroFG behind the player's back (DM_FG_BACKEND names the one chosen, vka_fg_backend.h).
+ * lsfg-vk.dll and is never replaced by ZeroFG behind the player's back (DM_FG_BACKEND names the one chosen, vka_fg_backend.h).
  */
 final class FrameGenChoice {
     private FrameGenChoice() {}
@@ -26,7 +26,7 @@ final class FrameGenChoice {
     static String name(int v) { return v == ZEROFG ? "ZeroFG" : v == LSFG ? "LSFG" : "Off"; }
 
     /** The words in a list of choices */
-    static String label(int v) { return v == ZEROFG ? "ZeroFG (built in)" : v == LSFG ? "LSFG (needs your Lossless.dll)" : "Off"; }
+    static String label(int v) { return v == ZEROFG ? "ZeroFG (built in)" : v == LSFG ? "LSFG (needs your lsfg-vk.dll)" : "Off"; }
 
     static String[] labels(boolean zerofgBuilt) {
         int[] o = offered(zerofgBuilt);
@@ -71,7 +71,7 @@ final class FrameGenChoice {
     }
 
     /**
-     * The move from the older on / off switch, once: on with a Lossless.dll becomes LSFG; on without one becomes ZeroFG (LSFG in a build without ZeroFG, which is what
+     * The move from the older on / off switch, once: on with a lsfg-vk.dll becomes LSFG; on without one becomes ZeroFG (LSFG in a build without ZeroFG, which is what
      * that build ran); off stays Off. The global value and each game's own move alike; a new value already stored wins. Returns the new values to write; the caller
      * then removes oldKeys(all)
      */

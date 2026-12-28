@@ -18,7 +18,7 @@ import java.io.OutputStream;
 import java.util.List;
 
 /**
- * Frame generation: the choice of generator (Off, ZeroFG built in, or LSFG with the user's own Lossless.dll: FrameGenChoice), the DLL and the settings. The DLL is never
+ * Frame generation: the choice of generator (Off, ZeroFG built in, or LSFG with the user's own lsfg-vk.dll: FrameGenChoice), the DLL and the settings. The DLL is never
  * part of the APK: the launcher looks for it in a few known places on the phone's storage (it has All files access), takes the first it finds, and keeps a copy in the
  * app's private files; the user can also pick it by hand. The host reads the copy (DM_LSFG_DLL), the choice (DM_LSFG, DM_FG_BACKEND) and the settings (DM_LSFG_*), and
  * takes changes made while the game runs through Native.frameGenBackendSet and Native.frameGenSet.
@@ -27,13 +27,13 @@ final class Lsfg {
     private Lsfg() {}
 
     /** The places looked in, in order; then the app's own folders */
-    static final String[] KNOWN = {"/storage/emulated/0/Documents/Emulation/bios/Lossless.dll", "/storage/emulated/0/Switch2/Lossless.dll", "/storage/emulated/0/Download/Lossless.dll"};
+    static final String[] KNOWN = {"/storage/emulated/0/Documents/Emulation/bios/lsfg-vk.dll", "/storage/emulated/0/Switch2/lsfg-vk.dll", "/storage/emulated/0/Download/lsfg-vk.dll"};
     static final int[] MULTS = {2, 3, 4}, TARGETS = {0, 60, 90, 120}, FLOWS = {25, 50, 75, 100};
 
-    static File privateCopy(Context c) { return new File(c.getFilesDir(), "lsfg/Lossless.dll"); }
+    static File privateCopy(Context c) { return new File(c.getFilesDir(), "lsfg/lsfg-vk.dll"); }
 
     private static boolean migrated;   // (this process moved the older switch, or found nothing to move)
-    /** The older on / off switch ("lsfg", "lsfg@<title ID>") moved to the choice, once (FrameGenChoice.migrate): on with a Lossless.dll is LSFG, on without one ZeroFG */
+    /** The older on / off switch ("lsfg", "lsfg@<title ID>") moved to the choice, once (FrameGenChoice.migrate): on with a lsfg-vk.dll is LSFG, on without one ZeroFG */
     static void migrate(Context c) {
         if (migrated) return;
         migrated = true;
@@ -64,13 +64,13 @@ final class Lsfg {
     }
     static boolean on(Context c) { return choice(c) != FrameGenChoice.OFF; }
     static boolean on(Context c, String titleId) { return choice(c, titleId) != FrameGenChoice.OFF; }
-    /** LSFG chosen and no Lossless.dll found: the rows and Settings say so, and the host reports "no Lossless.dll" (never ZeroFG in its place) */
+    /** LSFG chosen and no lsfg-vk.dll found: the rows and Settings say so, and the host reports "no lsfg-vk.dll" (never ZeroFG in its place) */
     static boolean needsDll(Context c, String titleId) { return choice(c, titleId) == FrameGenChoice.LSFG && find(c) == null; }
-    /** Settings' row and the game page's row: Off, ZeroFG with 2x, LSFG with 60 fps, or LSFG needing your Lossless.dll */
+    /** Settings' row and the game page's row: Off, ZeroFG with 2x, LSFG with 60 fps, or LSFG needing your lsfg-vk.dll */
     static String summary(Context c, String titleId) {
         int v = choice(c, titleId);
         if (v == FrameGenChoice.OFF) return "Off";
-        if (v == FrameGenChoice.LSFG && find(c) == null) return "LSFG \u00B7 needs your Lossless.dll";
+        if (v == FrameGenChoice.LSFG && find(c) == null) return "LSFG \u00B7 needs your lsfg-vk.dll";
         return FrameGenChoice.name(v) + " \u00B7 " + (target(c) > 0 ? target(c) + " fps" : multiplier(c) + "x");
     }
     static int multiplier(Context c) { return prefs(c).getInt("lsfg_mult", 2); }
@@ -107,7 +107,7 @@ final class Lsfg {
         File copy = privateCopy(c);
         File ext = c.getExternalFilesDir(null);
         String[] where = ext != null ? new String[KNOWN.length + 1] : KNOWN;
-        if (ext != null) { System.arraycopy(KNOWN, 0, where, 0, KNOWN.length); where[KNOWN.length] = new File(ext, "Lossless.dll").getPath(); }
+        if (ext != null) { System.arraycopy(KNOWN, 0, where, 0, KNOWN.length); where[KNOWN.length] = new File(ext, "lsfg-vk.dll").getPath(); }
         for (String p : where) {
             File f = new File(p);
             if (!looksLikeDll(f)) continue;
@@ -116,14 +116,14 @@ final class Lsfg {
                     try (InputStream in = new FileInputStream(f)) { copy(in, copy); }
                     copy.setLastModified(f.lastModified());
                 }
-                note = "Lossless.dll from " + p;
+                note = "lsfg-vk.dll from " + p;
                 return copy;
             } catch (IOException | SecurityException e) {
-                note = "Lossless.dll at " + p + " could not be copied: " + e.getMessage();
+                note = "lsfg-vk.dll at " + p + " could not be copied: " + e.getMessage();
             }
         }
-        if (looksLikeDll(copy)) { note = "Lossless.dll: the copy picked earlier"; return copy; }
-        if (note.isEmpty() || !note.contains("could not")) note = "Lossless.dll not found (looked in Documents/Emulation/bios, Switch2, Download and the app's files)";
+        if (looksLikeDll(copy)) { note = "lsfg-vk.dll: the copy picked earlier"; return copy; }
+        if (note.isEmpty() || !note.contains("could not")) note = "lsfg-vk.dll not found (looked in Documents/Emulation/bios, Switch2, Download and the app's files)";
         return null;
     }
 
@@ -134,7 +134,7 @@ final class Lsfg {
             copy(in, privateCopy(c));
         } catch (IOException | SecurityException e) { return e.getMessage(); }
         if (!looksLikeDll(privateCopy(c))) { privateCopy(c).delete(); return "that file is not a Windows DLL"; }
-        note = "Lossless.dll: picked by hand";
+        note = "lsfg-vk.dll: picked by hand";
         return null;
     }
 

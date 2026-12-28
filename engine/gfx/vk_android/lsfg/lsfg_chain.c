@@ -4,12 +4,12 @@
 // SPDX-FileCopyrightText: Copyright 2025 lsfg-vk
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Ported to C for Banana Native from Eden's src/video_core/renderer_vulkan/present/lsfg_{common,chain,mipmaps,alpha,beta,gamma,delta,generate}.cpp: the compute passes of
-// Lossless Scaling's frame generation (performance set) over two input frames. Per game frame: mipmaps of the luminance-like flow input (7 levels), alpha (4 stages per
-// level, history of 3 frames), beta (5 stages); per generated frame: gamma at each level and delta at the 3 finest, then generate into the output image. The images,
-// descriptor sets and pass order are Eden's. Differences: every chain image is put in GENERAL layout once when the chain is made, so the barriers between passes are
-// global memory barriers (Eden's per-image barriers keep the layout GENERAL as well); the pipelines of one pass are made once and shared by the levels that run it; the
-// outputs are the frame generation's own images (vka_framegen.c) instead of the swapchain frames, and their descriptor sets are written when the chain is made
+// Ported to C for Banana Native from Eden's src/video_core/renderer_vulkan/present/lsfg_{common,chain,shaders}.cpp: the compute passes of Lossless Scaling's
+// frame generation (performance set, lsfg-vk.dll 3.3.0.0) over two input frames. The chain has Eden's fixed 56-binding descriptor set layout, one pipeline
+// layout with two u32 push constants, 26 compute pipelines, layered images and three per-target descriptor sets; the constants live in one 9216-byte
+// uniform buffer indexed by a dynamic offset. Every chain image is put in GENERAL layout once by lsfg_chain_prepare, on the first warm frame before the copy
+// into the input; each generated target is transitioned per generation in lsfg_chain_generate. The outputs are the frame generation's own images
+// (vka_framegen.c), not Eden's swapchain images
 #include "../vka.h"
 #include "lsfg.h"
 #include <stdlib.h>
@@ -18,437 +18,710 @@
 #define LSFG_FORMAT VK_FORMAT_R8G8B8A8_UNORM
 #define LSFG_FLOW_FORMAT VK_FORMAT_R8_UNORM
 #define LSFG_MOTION_FORMAT VK_FORMAT_R16G16B16A16_SFLOAT
-enum { HIST = 3, MIPS = 7, ALPHA_STAGES = 4, BETA_STAGES = 5, BETA_OUTPUTS = 6, GAMMA_STAGES = 5, DELTA_STAGES = 10, DELTA_N = 3, FIRST_DELTA_LEVEL = 4,
-       MAX_IMAGES = 192, MAX_UBO = 48, DESCRIPTORS_PER_TYPE = 4096, FIXED_SETS = 64, SETS_PER_SLOT = 112 };
 
-typedef struct { VkImage img; VkDeviceMemory mem; VkImageView view; VkExtent2D ext; VkFormat fmt; } limg;
-typedef struct { VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe; } lpass;
-typedef struct { struct { float ts; int fi, fis; } key; VkDeviceSize off; } lubo;
+enum {
+    HIST = 3, MIPS = 7, ALPHA_STAGES = 4, BETA_STAGES = 5, BETA_OUTPUTS = 6, GAMMA_STAGES = 5,
+    DELTA_MOTION_STAGES = 5, DELTA_DETAIL_STAGES = 5, DELTA_N = 3, FIRST_DELTA_LEVEL = MIPS - DELTA_N,
+    MAX_IMAGES = 96, MAX_LAYERS = 6, NBINDINGS = 56, DESCRIPTORS_TOTAL = 226,
+    SOURCE_PERIOD = 2 * HIST, GENERATION_SLOTS = LSFG_GENERATION_SLOTS, GENERATION_WAVES = MIPS * GAMMA_STAGES,
+    MIPMAP_TILE = 64, NETWORK_TILE = 8, BETA_OUTPUT_TILE = 32, GENERATE_TILE = 16
+};
+
+typedef struct {
+    VkImage image;
+    VkDeviceMemory memory;
+    VkImageView view;                       // main view: 2D_ARRAY when arrayed, else 2D
+    VkImageView layer_views[MAX_LAYERS];    // 2D views of each layer
+    VkExtent2D extent;
+    VkFormat format;
+    uint32_t layers;
+    int arrayed;
+} limg;
+
+typedef struct { VkDescriptorType type; uint32_t count; } lbinding;
+static const lbinding LSFG_BINDINGS[NBINDINGS] = {
+    {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1},
+    {VK_DESCRIPTOR_TYPE_SAMPLER, 1}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1},
+    {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1},                                           // 4  frames
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, MIPS}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, MIPS},   // 5, 6  flow_mips
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, MIPS}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, MIPS},   // 7, 8  alpha_first
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, MIPS}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, MIPS},   // 9, 10 alpha_second
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, MIPS}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, MIPS},   // 11,12 alpha_third
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, MIPS}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, MIPS},   // 13,14 history
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1},         // 15,16 beta_first
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1},         // 17,18 beta_second
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1},         // 19,20 beta_first
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1},         // 21,22 beta_second
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, BETA_OUTPUTS}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, BETA_OUTPUTS},   // 23,24 beta_output
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, MIPS}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, MIPS},   // 25,26 gamma_first
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, MIPS}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, MIPS},   // 27,28 gamma_second
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, MIPS}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, MIPS},   // 29,30 gamma_first
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, MIPS}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, MIPS},   // 31,32 gamma_second
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, MIPS}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, MIPS},   // 33,34 motion
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, DELTA_N}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, DELTA_N},   // 35,36 delta_first
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, DELTA_N}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, DELTA_N},   // 37,38 delta_second
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, DELTA_N}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, DELTA_N},   // 39,40 delta_first
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, DELTA_N}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, DELTA_N},   // 41,42 delta_second
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, DELTA_N}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, DELTA_N},   // 43,44 delta_motion
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, DELTA_N}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, DELTA_N},   // 45,46 detail_first
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, DELTA_N}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, DELTA_N},   // 47,48 detail_second
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, DELTA_N}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, DELTA_N},   // 49,50 detail_first
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, DELTA_N}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, DELTA_N},   // 51,52 detail_second
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, DELTA_N}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, DELTA_N},   // 53,54 delta_detail
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1},                                           // 55 target
+};
+
+typedef struct {
+    float timestamp;
+    uint32_t source_index;
+    uint32_t advanced_color_kind;
+    uint32_t hdr_support;
+    float resolution_inv_scale;
+    float ui_threshold;
+} lconst;
+_Static_assert(sizeof(lconst) == 24, "LsfgConstants");
+
+typedef struct { uint32_t first_iteration, iteration; } lpush;
+_Static_assert(sizeof(lpush) == 8, "LsfgPushConstants");
+
+enum { CONSTANTS_STRIDE = 256 };
 
 struct lsfg_chain {
     int bad;
-    VkDescriptorPool pool; VkCommandPool cpool;
-    VkSampler samp, samp_border, samp_edge;
-    VkBuffer ubuf; VkDeviceMemory umem; uint8_t *umap; VkDeviceSize ustride; lubo ubo[MAX_UBO]; int nubo;
-    limg imgs[MAX_IMAGES]; int nimg;
-    limg *frames[2];
-    // mipmaps
-    lpass mip_pass; VkDescriptorSet mip_sets[2]; VkExtent2D flow_ext; limg *mip[MIPS];
-    // alpha
-    lpass alpha_pass[ALPHA_STAGES];
-    struct { limg *input, *t1, *t2, *t3[2], *out[HIST][2]; VkDescriptorSet sets[ALPHA_STAGES - 1], last[HIST]; } alpha[MIPS];
-    // beta
-    lpass beta_pass[BETA_STAGES];
-    VkDescriptorSet beta_first[HIST], beta_sets[BETA_STAGES - 1]; limg *beta_t1[2], *beta_t2[2], *beta_out[BETA_OUTPUTS];
-    // gamma
-    lpass gamma_pass[GAMMA_STAGES];
-    struct { limg *t1[3], *t2[2], *out; struct { VkDescriptorSet first[HIST], sets[GAMMA_STAGES - 1]; } g[LSFG_GENERATION_SLOTS]; } gamma[MIPS];
-    // delta
-    lpass delta_pass[DELTA_STAGES];
-    struct { limg *t1[3], *t2[2], *out1, *out2; struct { VkDescriptorSet first[HIST], sixth[HIST], sets[DELTA_STAGES - 2]; } g[LSFG_GENERATION_SLOTS]; } delta[DELTA_N];
-    // generate
-    lpass gen_pass; VkDescriptorSet gen_sets[LSFG_GENERATION_SLOTS][LSFG_MAX_GENERATIONS][2]; VkExtent2D out_ext;
+    VkDescriptorSetLayout set_layout;
+    VkPipelineLayout pipeline_layout;
+    VkDescriptorPool pool;
+    VkDescriptorSet sets[LSFG_MAX_GENERATIONS];
+    VkSampler samplers[3];
+    VkBuffer constants_buf;
+    VkDeviceMemory constants_mem;
+    VkImage targets[LSFG_MAX_GENERATIONS];
+    VkImageView target_views[LSFG_MAX_GENERATIONS];
+    limg images[MAX_IMAGES];
+    int nimg;
+    limg *frames;
+    limg *flow_mips[MIPS];
+    limg *alpha_first[MIPS];
+    limg *alpha_second[MIPS];
+    limg *alpha_third[MIPS];
+    limg *history[MIPS];
+    limg *beta_first[1];
+    limg *beta_second[1];
+    limg *beta_output[BETA_OUTPUTS];
+    limg *gamma_first[MIPS];
+    limg *gamma_second[MIPS];
+    limg *motion[MIPS];
+    limg *delta_first[DELTA_N];
+    limg *delta_second[DELTA_N];
+    limg *delta_motion[DELTA_N];
+    limg *detail_first[DELTA_N];
+    limg *detail_second[DELTA_N];
+    limg *delta_detail[DELTA_N];
+    VkPipeline pipe_mipmaps, pipe_generate;
+    VkPipeline pipe_alpha[ALPHA_STAGES];
+    VkPipeline pipe_beta[BETA_STAGES];
+    VkPipeline pipe_gamma[GAMMA_STAGES];
+    VkPipeline pipe_delta_motion[DELTA_MOTION_STAGES];
+    VkPipeline pipe_delta_detail[DELTA_DETAIL_STAGES];
+    int prepared;
 };
 
-// Entry points the replay's table (vka.h) does not carry
-#define LSFG_FNS(X) X(vkDestroyPipeline) X(vkDestroyPipelineLayout) X(vkDestroyDescriptorSetLayout) X(vkDestroyDescriptorPool) X(vkDestroyCommandPool)
-static struct { LSFG_FNS(VKA_DECL) } lk;
-static int lk_load(void) {
-    static int state;
-    if (!state) {
-        state = 1;
-#define LK_LOAD(f) lk.f = (PFN_##f)vk.vkGetDeviceProcAddr(V.dev, #f); if (!lk.f) { VRED("lsfg: no %s", #f); state = -1; }
-        LSFG_FNS(LK_LOAD)
-#undef LK_LOAD
-    }
-    return state > 0;
+static size_t generation_slot(size_t generation_count, size_t generation) {
+    return (generation_count - 1) * generation_count / 2 + generation;
 }
 
-static size_t gen_slot(size_t count, size_t gen) { return (count - 1) * count / 2 + gen; }
-static float slot_timestamp(size_t slot) {
-    size_t count = 1; while (gen_slot(count + 1, 0) <= slot) count++;
-    return (float)(slot - gen_slot(count, 0) + 1) / (float)(count + 1);
+static VkDeviceSize constants_offset(size_t slot, uint64_t frame_count) {
+    return (VkDeviceSize)(slot * SOURCE_PERIOD + frame_count % SOURCE_PERIOD) * CONSTANTS_STRIDE;
 }
-static uint32_t groups(uint32_t size, uint32_t shift) { return (size + (1u << shift) - 1) >> shift; }
 
-// ---------- Resources ----------
-static limg *img_new(lsfg_chain *c, VkExtent2D ext, VkFormat fmt) {
+static uint32_t group_count(uint32_t size, uint32_t tile) {
+    return (size + tile - 1) / tile;
+}
+
+static VkExtent2D halve_extent(VkExtent2D e) {
+    return (VkExtent2D){(e.width + 1) >> 1, (e.height + 1) >> 1};
+}
+
+static VkExtent2D shift_extent(VkExtent2D e, size_t shift) {
+    return (VkExtent2D){e.width >> shift, e.height >> shift};
+}
+
+static VkResult view_new(VkImageView *out, VkImage image, VkFormat format, VkImageViewType type, uint32_t base_layer, uint32_t layer_count) {
+    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = image;
+    vi.viewType = type;
+    vi.format = format;
+    vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    vi.subresourceRange.baseMipLevel = 0;
+    vi.subresourceRange.levelCount = 1;
+    vi.subresourceRange.baseArrayLayer = base_layer;
+    vi.subresourceRange.layerCount = layer_count;
+    return vk.vkCreateImageView(V.dev, &vi, NULL, out);
+}
+
+// Eden's LsfgImage: arrayed when layers_ != 0 (even a single-layer arrayed image gets a 2D_ARRAY main view), and a 2D view of each layer.
+static limg *img_new(lsfg_chain *c, VkExtent2D ext, VkFormat fmt, uint32_t layers_param) {
     if (c->bad) return NULL;
     if (c->nimg >= MAX_IMAGES) { VRED("lsfg: more than %d images", MAX_IMAGES); c->bad = 1; return NULL; }
-    limg *im = &c->imgs[c->nimg++];
-    im->ext = (VkExtent2D){ext.width ? ext.width : 1, ext.height ? ext.height : 1}; im->fmt = fmt;
-    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = fmt, .extent = {im->ext.width, im->ext.height, 1}, .mipLevels = 1, .arrayLayers = 1,
-        .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
-    VkResult r = vk.vkCreateImage(V.dev, &ci, NULL, &im->img);
-    VkMemoryRequirements mr = {0}; if (!r) vk.vkGetImageMemoryRequirements(V.dev, im->img, &mr);
-    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)};
-    if (!r && ai.memoryTypeIndex == UINT32_MAX) r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    if (!r) r = vk.vkAllocateMemory(V.dev, &ai, NULL, &im->mem);
-    if (!r) r = vk.vkBindImageMemory(V.dev, im->img, im->mem, 0);
-    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = im->img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    if (!r) r = vk.vkCreateImageView(V.dev, &vi, NULL, &im->view);
-    if (r) { VRED("lsfg: image %ux%u format %d: %d", im->ext.width, im->ext.height, fmt, r); c->bad = 1; return NULL; }
+    limg *im = &c->images[c->nimg++];
+    im->extent = (VkExtent2D){ext.width ? ext.width : 1, ext.height ? ext.height : 1};
+    im->format = fmt;
+    im->arrayed = layers_param != 0;
+    im->layers = layers_param ? layers_param : 1;
+
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = fmt;
+    ci.extent = (VkExtent3D){im->extent.width, im->extent.height, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = im->layers;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkResult r = vk.vkCreateImage(V.dev, &ci, NULL, &im->image);
+    VkMemoryRequirements mr = {0};
+    if (!r) vk.vkGetImageMemoryRequirements(V.dev, im->image, &mr);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    if (!r) {
+        ai.allocationSize = mr.size;
+        ai.memoryTypeIndex = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+        if (ai.memoryTypeIndex == UINT32_MAX) r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    if (!r) r = vk.vkAllocateMemory(V.dev, &ai, NULL, &im->memory);
+    if (!r) r = vk.vkBindImageMemory(V.dev, im->image, im->memory, 0);
+    if (!r) {
+        const VkImageViewType main_type = im->arrayed ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+        r = view_new(&im->view, im->image, fmt, main_type, 0, im->layers);
+    }
+    for (uint32_t layer = 0; !r && layer < im->layers; layer++) {
+        r = view_new(&im->layer_views[layer], im->image, fmt, VK_IMAGE_VIEW_TYPE_2D, layer, 1);
+    }
+    if (r) {
+        VRED("lsfg: image %ux%u x%u format %d: %d", im->extent.width, im->extent.height, im->layers, fmt, r);
+        c->bad = 1;
+        return NULL;
+    }
     return im;
 }
 
-static VkSampler sampler_new(lsfg_chain *c, VkSamplerAddressMode mode, VkCompareOp op, int white) {
-    VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR, .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
-        .addressModeU = mode, .addressModeV = mode, .addressModeW = mode, .compareOp = op, .maxLod = VK_LOD_CLAMP_NONE,
-        .borderColor = white ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK};
+static VkPipeline pipe_new(lsfg_chain *c, const lsfg_modules *mods, uint32_t id) {
+    if (c->bad) return VK_NULL_HANDLE;
+    const lsfg_module *m = lsfg_module_get(mods, id);
+    if (!m || !m->words || !m->nwords) { VRED("lsfg: shader %u is missing", id); c->bad = 1; return VK_NULL_HANDLE; }
+    VkShaderModule sm = VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    mi.codeSize = (size_t)m->nwords * 4;
+    mi.pCode = m->words;
+    VkResult r = vk.vkCreateShaderModule(V.dev, &mi, NULL, &sm);
+    VkPipeline p = VK_NULL_HANDLE;
+    if (!r) {
+        VkComputePipelineCreateInfo pi = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        pi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        pi.stage.module = sm;
+        pi.stage.pName = "main";
+        pi.layout = c->pipeline_layout;
+        pi.basePipelineHandle = VK_NULL_HANDLE;
+        pi.basePipelineIndex = 0;
+        r = vk.vkCreateComputePipelines(V.dev, VK_NULL_HANDLE, 1, &pi, NULL, &p);
+    }
+    if (sm) vk.vkDestroyShaderModule(V.dev, sm, NULL);
+    if (r) { VRED("lsfg: pipeline of shader %u: %d", id, r); c->bad = 1; return VK_NULL_HANDLE; }
+    return p;
+}
+
+static void create_layout_and_pipelines(lsfg_chain *c, const lsfg_modules *mods) {
+    VkDescriptorSetLayoutBinding bindings[NBINDINGS];
+    for (uint32_t i = 0; i < NBINDINGS; i++) {
+        VkDescriptorSetLayoutBinding *b = &bindings[i];
+        memset(b, 0, sizeof *b);
+        b->binding = i;
+        b->descriptorType = LSFG_BINDINGS[i].type;
+        b->descriptorCount = LSFG_BINDINGS[i].count;
+        b->stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo dl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dl.bindingCount = NBINDINGS;
+    dl.pBindings = bindings;
+    VkResult r = vk.vkCreateDescriptorSetLayout(V.dev, &dl, NULL, &c->set_layout);
+    if (r) { VRED("lsfg: descriptor set layout: %d", r); c->bad = 1; return; }
+    VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(lpush)};
+    VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pl.setLayoutCount = 1;
+    pl.pSetLayouts = &c->set_layout;
+    pl.pushConstantRangeCount = 1;
+    pl.pPushConstantRanges = &pcr;
+    r = vk.vkCreatePipelineLayout(V.dev, &pl, NULL, &c->pipeline_layout);
+    if (r) { VRED("lsfg: pipeline layout: %d", r); c->bad = 1; return; }
+
+    c->pipe_mipmaps = pipe_new(c, mods, LSFG_SH_MIPMAPS);
+    c->pipe_generate = pipe_new(c, mods, LSFG_SH_GENERATE);
+    for (uint32_t i = 0; i < GAMMA_STAGES && !c->bad; i++) c->pipe_gamma[i] = pipe_new(c, mods, LSFG_SH_GAMMA + i);
+    for (uint32_t i = 0; i < DELTA_MOTION_STAGES && !c->bad; i++) c->pipe_delta_motion[i] = pipe_new(c, mods, LSFG_SH_DELTA_MOTION + i);
+    for (uint32_t i = 0; i < ALPHA_STAGES && !c->bad; i++) c->pipe_alpha[i] = pipe_new(c, mods, LSFG_SH_ALPHA + i);
+    for (uint32_t i = 0; i < DELTA_DETAIL_STAGES && !c->bad; i++) c->pipe_delta_detail[i] = pipe_new(c, mods, LSFG_SH_DELTA_DETAIL + i);
+    for (uint32_t i = 0; i < BETA_STAGES && !c->bad; i++) c->pipe_beta[i] = pipe_new(c, mods, LSFG_SH_BETA + i);
+}
+
+static void create_images(lsfg_chain *c, VkExtent2D extent, float flow_scale) {
+    if (c->bad) return;
+    const VkExtent2D flow_extent = {
+        (uint32_t)((float)extent.width * flow_scale) ? (uint32_t)((float)extent.width * flow_scale) : 1,
+        (uint32_t)((float)extent.height * flow_scale) ? (uint32_t)((float)extent.height * flow_scale) : 1,
+    };
+    c->frames = img_new(c, extent, LSFG_FORMAT, 2);
+    for (size_t i = 0; i < MIPS && !c->bad; i++) c->flow_mips[i] = img_new(c, shift_extent(flow_extent, i), LSFG_FLOW_FORMAT, 0);
+    for (size_t i = 0; i < MIPS && !c->bad; i++) {
+        const VkExtent2D half = halve_extent(c->flow_mips[MIPS - 1 - i]->extent);
+        const VkExtent2D quarter = halve_extent(half);
+        c->alpha_first[i] = img_new(c, half, LSFG_FORMAT, 1);
+        c->alpha_second[i] = img_new(c, half, LSFG_FORMAT, 1);
+        c->alpha_third[i] = img_new(c, quarter, LSFG_FORMAT, 2);
+        c->history[i] = img_new(c, quarter, LSFG_FORMAT, 2 * HIST);
+        c->gamma_first[i] = img_new(c, quarter, LSFG_FORMAT, 3);
+        c->gamma_second[i] = img_new(c, quarter, LSFG_FORMAT, 2);
+        c->motion[i] = img_new(c, quarter, LSFG_MOTION_FORMAT, 0);
+    }
+    if (c->bad) return;
+    const VkExtent2D beta_extent = c->history[MIPS - 1]->extent;
+    c->beta_first[0] = img_new(c, beta_extent, LSFG_FORMAT, 2);
+    c->beta_second[0] = img_new(c, beta_extent, LSFG_FORMAT, 2);
+    for (size_t i = 0; i < BETA_OUTPUTS && !c->bad; i++) c->beta_output[i] = img_new(c, shift_extent(beta_extent, i), LSFG_FLOW_FORMAT, 0);
+    for (size_t i = 0; i < DELTA_N && !c->bad; i++) {
+        const VkExtent2D size = c->history[FIRST_DELTA_LEVEL + i]->extent;
+        c->delta_first[i] = img_new(c, size, LSFG_FORMAT, 3);
+        c->delta_second[i] = img_new(c, size, LSFG_FORMAT, 2);
+        c->delta_motion[i] = img_new(c, size, LSFG_MOTION_FORMAT, 0);
+        c->detail_first[i] = img_new(c, size, LSFG_FORMAT, 1);
+        c->detail_second[i] = img_new(c, size, LSFG_FORMAT, 1);
+        c->delta_detail[i] = img_new(c, size, LSFG_MOTION_FORMAT, 0);
+    }
+}
+
+static void create_constants(lsfg_chain *c, float flow_scale) {
+    if (c->bad) return;
+    const VkDeviceSize size = constants_offset(GENERATION_SLOTS, 0);
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = size;
+    bi.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkResult r = vk.vkCreateBuffer(V.dev, &bi, NULL, &c->constants_buf);
+    VkMemoryRequirements mr = {0};
+    if (!r) vk.vkGetBufferMemoryRequirements(V.dev, c->constants_buf, &mr);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    if (!r) {
+        ai.allocationSize = mr.size;
+        ai.memoryTypeIndex = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+        if (ai.memoryTypeIndex == UINT32_MAX) r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    if (!r) r = vk.vkAllocateMemory(V.dev, &ai, NULL, &c->constants_mem);
+    if (!r) r = vk.vkBindBufferMemory(V.dev, c->constants_buf, c->constants_mem, 0);
+    void *map = NULL;
+    if (!r) r = vk.vkMapMemory(V.dev, c->constants_mem, 0, VK_WHOLE_SIZE, 0, &map);
+    if (!r) {
+        uint8_t *bytes = map;
+        memset(bytes, 0, (size_t)size);
+        for (size_t count = 1; count <= LSFG_MAX_GENERATIONS; count++) {
+            for (size_t generation = 0; generation < count; generation++) {
+                for (uint32_t source = 0; source < SOURCE_PERIOD; source++) {
+                    const lconst values = {
+                        .timestamp = (float)(generation + 1) / (float)(count + 1),
+                        .source_index = source,
+                        .advanced_color_kind = 0,
+                        .hdr_support = 0,
+                        .resolution_inv_scale = 1.0f / flow_scale,
+                        .ui_threshold = 0.5f,
+                    };
+                    const VkDeviceSize off = constants_offset(generation_slot(count, generation), source);
+                    memcpy(bytes + off, &values, sizeof values);
+                }
+            }
+        }
+        vk.vkUnmapMemory(V.dev, c->constants_mem);
+    }
+    if (r) { VRED("lsfg: constants buffer: %d", r); c->bad = 1; }
+}
+
+static VkSampler sampler_new(lsfg_chain *c, VkSamplerAddressMode address_mode, VkBorderColor border_color) {
+    VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    si.magFilter = VK_FILTER_LINEAR;
+    si.minFilter = VK_FILTER_LINEAR;
+    si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    si.addressModeU = address_mode;
+    si.addressModeV = address_mode;
+    si.addressModeW = address_mode;
+    si.mipLodBias = 0.0f;
+    si.anisotropyEnable = VK_FALSE;
+    si.maxAnisotropy = 0.0f;
+    si.compareEnable = VK_FALSE;
+    si.compareOp = VK_COMPARE_OP_NEVER;
+    si.minLod = 0.0f;
+    si.maxLod = VK_LOD_CLAMP_NONE;
+    si.borderColor = border_color;
+    si.unnormalizedCoordinates = VK_FALSE;
     VkSampler s = VK_NULL_HANDLE;
     if (vk.vkCreateSampler(V.dev, &si, NULL, &s)) { VRED("lsfg: sampler"); c->bad = 1; }
     return s;
 }
 
-// The constants of a pass (Eden's LsfgConstants, 48 bytes) at their offset in the chain's uniform buffer; one entry per distinct (timestamp, first_iter, first_iter_s)
-typedef struct { uint32_t input_offset[2], first_iter, first_iter_s, advanced_color_kind, hdr_support; float resolution_inv_scale, timestamp, ui_threshold; uint32_t pad[3]; } lconst;
-_Static_assert(sizeof(lconst) == 48, "LsfgConstants");
-static VkDeviceSize ubo_get(lsfg_chain *c, float flow_scale, float ts, int fi, int fis) {
-    for (int i = 0; i < c->nubo; i++) if (c->ubo[i].key.ts == ts && c->ubo[i].key.fi == fi && c->ubo[i].key.fis == fis) return c->ubo[i].off;
-    if (c->nubo >= MAX_UBO) { VRED("lsfg: more than %d constant blocks", MAX_UBO); c->bad = 1; return 0; }
-    lubo *u = &c->ubo[c->nubo]; u->key.ts = ts; u->key.fi = fi; u->key.fis = fis; u->off = (VkDeviceSize)c->nubo * c->ustride; c->nubo++;
-    lconst k = {{0, 0}, fi ? 1u : 0u, fis ? 1u : 0u, 0, 0, 1.0f / flow_scale, ts, 0.5f, {0, 0, 0}};
-    if (c->umap) memcpy(c->umap + u->off, &k, sizeof k);
-    return u->off;
-}
-
-// A pass: the compute pipeline of shader id with its set layout, one descriptor per binding in the order of types (the bindings lsfg_dll.c renumbered)
-typedef struct { int n; VkDescriptorType t; } lbind;
-static void pass_new(lsfg_chain *c, lpass *p, const lsfg_modules *mods, uint32_t id, const lbind *b, int nb) {
+static void create_samplers(lsfg_chain *c) {
     if (c->bad) return;
-    VkDescriptorSetLayoutBinding bs[32]; uint32_t n = 0;
-    for (int i = 0; i < nb; i++) for (int j = 0; j < b[i].n && n < 32; j++, n++) bs[n] = (VkDescriptorSetLayoutBinding){n, b[i].t, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
-    VkDescriptorSetLayoutCreateInfo dl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = n, .pBindings = bs};
-    VkResult r = vk.vkCreateDescriptorSetLayout(V.dev, &dl, NULL, &p->dsl);
-    VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &p->dsl};
-    if (!r) r = vk.vkCreatePipelineLayout(V.dev, &li, NULL, &p->pl);
-    const lsfg_module *m = lsfg_module_get(mods, id);
-    VkShaderModule sm = VK_NULL_HANDLE;
-    VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = m ? m->nwords * 4u : 0, .pCode = m ? m->words : NULL};
-    if (!r) r = m ? vk.vkCreateShaderModule(V.dev, &mi, NULL, &sm) : VK_ERROR_INITIALIZATION_FAILED;
-    VkComputePipelineCreateInfo pi = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-        .stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = sm, .pName = "main"}, .layout = p->pl};
-    if (!r) r = vk.vkCreateComputePipelines(V.dev, VK_NULL_HANDLE, 1, &pi, NULL, &p->pipe);
-    if (sm) vk.vkDestroyShaderModule(V.dev, sm, NULL);
-    if (r) { VRED("lsfg: pipeline of shader %u: %d", id, r); c->bad = 1; }
-}
-static VkDescriptorSet set_new(lsfg_chain *c, const lpass *p) {
-    if (c->bad) return VK_NULL_HANDLE;
-    VkDescriptorSet s = VK_NULL_HANDLE;
-    VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = c->pool, .descriptorSetCount = 1, .pSetLayouts = &p->dsl};
-    VkResult r = vk.vkAllocateDescriptorSets(V.dev, &ai, &s);
-    if (r) { VRED("lsfg: descriptor set: %d", r); c->bad = 1; }
-    return s;
+    c->samplers[0] = sampler_new(c, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK);
+    c->samplers[1] = sampler_new(c, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE);
+    c->samplers[2] = sampler_new(c, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK);
 }
 
-// The descriptor writer (Eden's LsfgDescriptorWriter): bindings 0, 1, 2, ... in the order they are added; a NULL image is a null descriptor
-typedef struct { lsfg_chain *c; VkDescriptorSet set; uint32_t n; VkWriteDescriptorSet w[32]; VkDescriptorImageInfo ii[32]; VkDescriptorBufferInfo bi[32]; } lwriter;
-static void w_begin(lwriter *w, lsfg_chain *c, VkDescriptorSet s) { w->c = c; w->set = s; w->n = 0; }
-static void w_image(lwriter *w, VkDescriptorType t, VkSampler s, VkImageView v) {
-    if (w->n >= 32) return;
-    w->ii[w->n] = (VkDescriptorImageInfo){s, v, v ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED};
-    w->w[w->n] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = w->set, .dstBinding = w->n, .descriptorCount = 1, .descriptorType = t, .pImageInfo = &w->ii[w->n]};
-    w->n++;
-}
-static void w_samp(lwriter *w, VkSampler s) { w_image(w, VK_DESCRIPTOR_TYPE_SAMPLER, s, VK_NULL_HANDLE); }
-static void w_tex(lwriter *w, const limg *im) { w_image(w, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_NULL_HANDLE, im ? im->view : VK_NULL_HANDLE); }
-static void w_texs(lwriter *w, limg *const *ims, int n) { for (int i = 0; i < n; i++) w_tex(w, ims[i]); }
-static void w_store(lwriter *w, const limg *im) { w_image(w, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_NULL_HANDLE, im ? im->view : VK_NULL_HANDLE); }
-static void w_stores(lwriter *w, limg *const *ims, int n) { for (int i = 0; i < n; i++) w_store(w, ims[i]); }
-static void w_view(lwriter *w, VkImageView v) { w_image(w, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_NULL_HANDLE, v); }
-static void w_ubo(lwriter *w, VkDeviceSize off) {
-    if (w->n >= 32) return;
-    w->bi[w->n] = (VkDescriptorBufferInfo){w->c->ubuf, off, sizeof(lconst)};
-    w->w[w->n] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = w->set, .dstBinding = w->n, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &w->bi[w->n]};
-    w->n++;
-}
-static void w_end(lwriter *w) { if (!w->c->bad && w->n) vk.vkUpdateDescriptorSets(V.dev, w->n, w->w, 0, NULL); }
+// Eden's SetWriter: one VkWriteDescriptorSet per binding in binding order, carrying all its image infos in one write.
+typedef struct {
+    lsfg_chain *c;
+    VkDescriptorSet set;
+    uint32_t nw, ni;
+    VkWriteDescriptorSet writes[NBINDINGS];
+    VkDescriptorImageInfo images[256];
+    VkDescriptorBufferInfo buffer;
+} lwriter;
 
-static void barrier(VkCommandBuffer cb, VkPipelineStageFlags src, VkAccessFlags sa, VkPipelineStageFlags dst, VkAccessFlags da) {
-    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = sa, .dstAccessMask = da};
-    vk.vkCmdPipelineBarrier(cb, src, dst, 0, 1, &mb, 0, NULL, 0, NULL);
-}
-static void cbar(VkCommandBuffer cb) {   // one compute pass's writes before the next pass reads or overwrites them
-    barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-}
-static void run(VkCommandBuffer cb, const lpass *p, VkDescriptorSet s, uint32_t gx, uint32_t gy) {
-    vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
-    vk.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pl, 0, 1, &s, 0, NULL);
-    vk.vkCmdDispatch(cb, gx, gy, 1);
+static void w_start(lwriter *w, lsfg_chain *c, VkDescriptorSet set) {
+    memset(w, 0, sizeof *w);
+    w->c = c;
+    w->set = set;
 }
 
-#define S_UBO VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
-#define S_SMP VK_DESCRIPTOR_TYPE_SAMPLER
-#define S_TEX VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
-#define S_STO VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
-#define PASS(p, id, ...) do { const lbind b_[] = {__VA_ARGS__}; pass_new(c, p, mods, id, b_, (int)(sizeof b_ / sizeof b_[0])); } while (0)
+static int w_check(lwriter *w, VkDescriptorType type, uint32_t count) {
+    if (w->nw >= NBINDINGS) { VRED("lsfg: more than %d descriptor writes", NBINDINGS); w->c->bad = 1; return 0; }
+    const lbinding *b = &LSFG_BINDINGS[w->nw];
+    if (b->type != type || b->count != count) {
+        VRED("lsfg: descriptor binding %u (want %d x%u, got %d x%u)", w->nw, b->type, b->count, type, count);
+        w->c->bad = 1;
+        return 0;
+    }
+    return 1;
+}
 
-static VkExtent2D halve(VkExtent2D e) { return (VkExtent2D){(e.width + 1) >> 1, (e.height + 1) >> 1}; }
+static void w_ubo(lwriter *w) {
+    const uint32_t b = w->nw;
+    if (!w_check(w, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1)) return;
+    w->buffer = (VkDescriptorBufferInfo){w->c->constants_buf, 0, sizeof(lconst)};
+    w->writes[b] = (VkWriteDescriptorSet){
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = w->set, .dstBinding = b, .dstArrayElement = 0,
+        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .pBufferInfo = &w->buffer,
+    };
+    w->nw++;
+}
 
-// ---------- The chain ----------
+static void w_sampler(lwriter *w, VkSampler sampler) {
+    const uint32_t b = w->nw;
+    if (!w_check(w, VK_DESCRIPTOR_TYPE_SAMPLER, 1)) return;
+    if (w->ni >= (uint32_t)(sizeof w->images / sizeof w->images[0])) { w->c->bad = 1; return; }
+    w->images[w->ni] = (VkDescriptorImageInfo){sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+    w->writes[b] = (VkWriteDescriptorSet){
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = w->set, .dstBinding = b, .dstArrayElement = 0,
+        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = &w->images[w->ni],
+    };
+    w->ni++;
+    w->nw++;
+}
+
+static void w_image_view(lwriter *w, VkDescriptorType type, VkImageView view) {
+    const uint32_t b = w->nw;
+    if (!w_check(w, type, 1)) return;
+    if (w->ni >= (uint32_t)(sizeof w->images / sizeof w->images[0])) { w->c->bad = 1; return; }
+    w->images[w->ni] = (VkDescriptorImageInfo){VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
+    w->writes[b] = (VkWriteDescriptorSet){
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = w->set, .dstBinding = b, .dstArrayElement = 0,
+        .descriptorCount = 1, .descriptorType = type, .pImageInfo = &w->images[w->ni],
+    };
+    w->ni++;
+    w->nw++;
+}
+
+static void w_images(lwriter *w, VkDescriptorType type, limg *const *images, uint32_t count) {
+    const uint32_t b = w->nw;
+    if (!w_check(w, type, count)) return;
+    const uint32_t first = w->ni;
+    if (first + count > (uint32_t)(sizeof w->images / sizeof w->images[0])) { w->c->bad = 1; return; }
+    for (uint32_t i = 0; i < count; i++) {
+        w->images[w->ni] = (VkDescriptorImageInfo){VK_NULL_HANDLE, images[i] ? images[i]->view : VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL};
+        w->ni++;
+    }
+    w->writes[b] = (VkWriteDescriptorSet){
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = w->set, .dstBinding = b, .dstArrayElement = 0,
+        .descriptorCount = count, .descriptorType = type, .pImageInfo = &w->images[first],
+    };
+    w->nw++;
+}
+
+static void set_write(lsfg_chain *c, uint32_t target) {
+    lwriter w;
+    w_start(&w, c, c->sets[target]);
+    w_ubo(&w);
+    for (int i = 0; i < 3; i++) w_sampler(&w, c->samplers[i]);
+    w_image_view(&w, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, c->frames->view);
+    w_images(&w, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, c->flow_mips, MIPS);
+    w_images(&w, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, c->flow_mips, MIPS);
+    w_images(&w, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, c->alpha_first, MIPS);
+    w_images(&w, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, c->alpha_first, MIPS);
+    w_images(&w, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, c->alpha_second, MIPS);
+    w_images(&w, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, c->alpha_second, MIPS);
+    w_images(&w, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, c->alpha_third, MIPS);
+    w_images(&w, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, c->alpha_third, MIPS);
+    w_images(&w, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, c->history, MIPS);
+    w_images(&w, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, c->history, MIPS);
+    for (int i = 0; i < 2; i++) {
+        w_image_view(&w, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, c->beta_first[0]->view);
+        w_image_view(&w, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, c->beta_first[0]->view);
+        w_image_view(&w, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, c->beta_second[0]->view);
+        w_image_view(&w, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, c->beta_second[0]->view);
+    }
+    w_images(&w, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, c->beta_output, BETA_OUTPUTS);
+    w_images(&w, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, c->beta_output, BETA_OUTPUTS);
+    for (int i = 0; i < 2; i++) {
+        w_images(&w, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, c->gamma_first, MIPS);
+        w_images(&w, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, c->gamma_first, MIPS);
+        w_images(&w, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, c->gamma_second, MIPS);
+        w_images(&w, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, c->gamma_second, MIPS);
+    }
+    w_images(&w, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, c->motion, MIPS);
+    w_images(&w, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, c->motion, MIPS);
+    for (int i = 0; i < 2; i++) {
+        w_images(&w, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, c->delta_first, DELTA_N);
+        w_images(&w, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, c->delta_first, DELTA_N);
+        w_images(&w, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, c->delta_second, DELTA_N);
+        w_images(&w, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, c->delta_second, DELTA_N);
+    }
+    w_images(&w, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, c->delta_motion, DELTA_N);
+    w_images(&w, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, c->delta_motion, DELTA_N);
+    for (int i = 0; i < 2; i++) {
+        w_images(&w, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, c->detail_first, DELTA_N);
+        w_images(&w, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, c->detail_first, DELTA_N);
+        w_images(&w, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, c->detail_second, DELTA_N);
+        w_images(&w, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, c->detail_second, DELTA_N);
+    }
+    w_images(&w, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, c->delta_detail, DELTA_N);
+    w_images(&w, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, c->delta_detail, DELTA_N);
+    w_image_view(&w, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, c->target_views[target]);
+    if (w.nw != NBINDINGS) { VRED("lsfg: %u of %d descriptor bindings written", w.nw, NBINDINGS); c->bad = 1; return; }
+    if (!c->bad) vk.vkUpdateDescriptorSets(V.dev, w.nw, w.writes, 0, NULL);
+}
+
+static void create_sets(lsfg_chain *c) {
+    if (c->bad) return;
+    for (int i = 0; i < LSFG_MAX_GENERATIONS; i++) {
+        if (!c->targets[i] || !c->target_views[i]) { VRED("lsfg: missing output %d", i); c->bad = 1; return; }
+    }
+    VkDescriptorPoolSize ps[4] = {
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, (uint32_t)(DESCRIPTORS_TOTAL * LSFG_MAX_GENERATIONS)},
+        {VK_DESCRIPTOR_TYPE_SAMPLER, (uint32_t)(DESCRIPTORS_TOTAL * LSFG_MAX_GENERATIONS)},
+        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, (uint32_t)(DESCRIPTORS_TOTAL * LSFG_MAX_GENERATIONS)},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, (uint32_t)(DESCRIPTORS_TOTAL * LSFG_MAX_GENERATIONS)},
+    };
+    VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pi.maxSets = LSFG_MAX_GENERATIONS;
+    pi.poolSizeCount = 4;
+    pi.pPoolSizes = ps;
+    VkResult r = vk.vkCreateDescriptorPool(V.dev, &pi, NULL, &c->pool);
+    if (r) { VRED("lsfg: descriptor pool: %d", r); c->bad = 1; return; }
+    VkDescriptorSetLayout layouts[LSFG_MAX_GENERATIONS];
+    for (int i = 0; i < LSFG_MAX_GENERATIONS; i++) layouts[i] = c->set_layout;
+    VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = c->pool;
+    ai.descriptorSetCount = LSFG_MAX_GENERATIONS;
+    ai.pSetLayouts = layouts;
+    r = vk.vkAllocateDescriptorSets(V.dev, &ai, c->sets);
+    if (r) { VRED("lsfg: descriptor sets: %d", r); c->bad = 1; return; }
+    for (uint32_t i = 0; i < LSFG_MAX_GENERATIONS && !c->bad; i++) set_write(c, i);
+}
+
+void lsfg_chain_free(lsfg_chain *c);
+
 lsfg_chain *lsfg_chain_new(const lsfg_modules *mods, VkExtent2D ext, float flow_scale, VkImage outs[LSFG_MAX_GENERATIONS], VkImageView out_views[LSFG_MAX_GENERATIONS]) {
-    if (!lk_load()) return NULL;
+    if (!mods || !outs || !out_views || !(flow_scale > 0.0f)) return NULL;
     lsfg_chain *c = calloc(1, sizeof *c);
     if (!c) return NULL;
-    lwriter w;
-    // Descriptor pool, samplers, uniform buffer
-    VkDescriptorPoolSize ps[4] = {{S_UBO, DESCRIPTORS_PER_TYPE}, {S_SMP, DESCRIPTORS_PER_TYPE}, {S_TEX, DESCRIPTORS_PER_TYPE}, {S_STO, DESCRIPTORS_PER_TYPE}};
-    VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = FIXED_SETS + SETS_PER_SLOT * LSFG_GENERATION_SLOTS, .poolSizeCount = 4, .pPoolSizes = ps};
-    if (vk.vkCreateDescriptorPool(V.dev, &pi, NULL, &c->pool)) { VRED("lsfg: descriptor pool"); c->bad = 1; }
-    c->samp = sampler_new(c, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_COMPARE_OP_NEVER, 0);
-    c->samp_border = sampler_new(c, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_COMPARE_OP_NEVER, 1);
-    c->samp_edge = sampler_new(c, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_COMPARE_OP_ALWAYS, 0);
-    VkDeviceSize al = V.ub_align ? V.ub_align : 256; c->ustride = (sizeof(lconst) + al - 1) / al * al;
-    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = c->ustride * MAX_UBO, .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
-    VkResult r = vk.vkCreateBuffer(V.dev, &bi, NULL, &c->ubuf);
-    VkMemoryRequirements mr = {0}; if (!r) vk.vkGetBufferMemoryRequirements(V.dev, c->ubuf, &mr);
-    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
-        .memoryTypeIndex = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
-    if (!r && ai.memoryTypeIndex == UINT32_MAX) r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    if (!r) r = vk.vkAllocateMemory(V.dev, &ai, NULL, &c->umem);
-    if (!r) r = vk.vkBindBufferMemory(V.dev, c->ubuf, c->umem, 0);
-    void *map = NULL; if (!r) r = vk.vkMapMemory(V.dev, c->umem, 0, VK_WHOLE_SIZE, 0, &map);
-    if (r) { VRED("lsfg: uniform buffer: %d", r); c->bad = 1; } else c->umap = map;
-
-    // Inputs
-    for (int i = 0; i < 2; i++) c->frames[i] = img_new(c, ext, LSFG_FORMAT);
-
-    // Mipmaps (LsfgMipmaps)
-    PASS(&c->mip_pass, LSFG_SH_MIPMAPS, {1, S_UBO}, {1, S_SMP}, {1, S_TEX}, {MIPS, S_STO});
-    c->flow_ext = (VkExtent2D){(uint32_t)(ext.width * flow_scale), (uint32_t)(ext.height * flow_scale)};
-    if (!c->flow_ext.width) c->flow_ext.width = 1;
-    if (!c->flow_ext.height) c->flow_ext.height = 1;
-    for (int i = 0; i < MIPS; i++) c->mip[i] = img_new(c, (VkExtent2D){c->flow_ext.width >> i, c->flow_ext.height >> i}, LSFG_FLOW_FORMAT);
-    for (int i = 0; i < 2; i++) {
-        c->mip_sets[i] = set_new(c, &c->mip_pass);
-        w_begin(&w, c, c->mip_sets[i]); w_ubo(&w, ubo_get(c, flow_scale, 0, 0, 0)); w_samp(&w, c->samp); w_tex(&w, c->frames[i]); w_stores(&w, c->mip, MIPS); w_end(&w);
-    }
-
-    // Alpha (LsfgAlphaPasses, LsfgAlpha per level)
-    PASS(&c->alpha_pass[0], 290, {1, S_SMP}, {1, S_TEX}, {1, S_STO});
-    PASS(&c->alpha_pass[1], 291, {1, S_SMP}, {1, S_TEX}, {1, S_STO});
-    PASS(&c->alpha_pass[2], 292, {1, S_SMP}, {1, S_TEX}, {2, S_STO});
-    PASS(&c->alpha_pass[3], 293, {1, S_SMP}, {2, S_TEX}, {2, S_STO});
-    for (int l = 0; l < MIPS && !c->bad; l++) {
-        __typeof__(c->alpha[0]) *a = &c->alpha[l];
-        a->input = c->mip[l];
-        VkExtent2D half = halve(a->input->ext), quarter = halve(half);
-        a->t1 = img_new(c, half, LSFG_FORMAT); a->t2 = img_new(c, half, LSFG_FORMAT);
-        for (int i = 0; i < 2; i++) { a->t3[i] = img_new(c, quarter, LSFG_FORMAT); for (int j = 0; j < HIST; j++) a->out[j][i] = img_new(c, quarter, LSFG_FORMAT); }
-        for (int s = 0; s < ALPHA_STAGES - 1; s++) a->sets[s] = set_new(c, &c->alpha_pass[s]);
-        for (int h = 0; h < HIST; h++) a->last[h] = set_new(c, &c->alpha_pass[3]);
-        if (c->bad) break;
-        w_begin(&w, c, a->sets[0]); w_samp(&w, c->samp); w_tex(&w, a->input); w_store(&w, a->t1); w_end(&w);
-        w_begin(&w, c, a->sets[1]); w_samp(&w, c->samp); w_tex(&w, a->t1); w_store(&w, a->t2); w_end(&w);
-        w_begin(&w, c, a->sets[2]); w_samp(&w, c->samp); w_tex(&w, a->t2); w_stores(&w, a->t3, 2); w_end(&w);
-        for (int h = 0; h < HIST; h++) { w_begin(&w, c, a->last[h]); w_samp(&w, c->samp); w_texs(&w, a->t3, 2); w_stores(&w, a->out[h], 2); w_end(&w); }
-    }
-
-    // Beta (LsfgBeta, on alpha level 0's outputs)
-    PASS(&c->beta_pass[0], 298, {1, S_SMP}, {6, S_TEX}, {2, S_STO});
-    for (int i = 1; i < BETA_STAGES - 1; i++) PASS(&c->beta_pass[i], 298 + (uint32_t)i, {1, S_SMP}, {2, S_TEX}, {2, S_STO});
-    PASS(&c->beta_pass[4], 302, {1, S_UBO}, {1, S_SMP}, {2, S_TEX}, {6, S_STO});
-    if (!c->bad) {
-        limg *(*in)[2] = c->alpha[0].out;
-        VkExtent2D e = in[0][0]->ext;
-        for (int i = 0; i < 2; i++) { c->beta_t1[i] = img_new(c, e, LSFG_FORMAT); c->beta_t2[i] = img_new(c, e, LSFG_FORMAT); }
-        for (int i = 0; i < BETA_OUTPUTS; i++) c->beta_out[i] = img_new(c, (VkExtent2D){e.width >> i, e.height >> i}, LSFG_FLOW_FORMAT);
-        for (int h = 0; h < HIST; h++) c->beta_first[h] = set_new(c, &c->beta_pass[0]);
-        for (int s = 0; s < BETA_STAGES - 1; s++) c->beta_sets[s] = set_new(c, &c->beta_pass[s + 1]);
-        for (int h = 0; h < HIST && !c->bad; h++) {
-            w_begin(&w, c, c->beta_first[h]); w_samp(&w, c->samp_border);
-            w_texs(&w, in[(h + 1) % HIST], 2); w_texs(&w, in[(h + 2) % HIST], 2); w_texs(&w, in[h % HIST], 2); w_stores(&w, c->beta_t1, 2); w_end(&w);
-        }
-        if (!c->bad) {
-            w_begin(&w, c, c->beta_sets[0]); w_samp(&w, c->samp); w_texs(&w, c->beta_t1, 2); w_stores(&w, c->beta_t2, 2); w_end(&w);
-            w_begin(&w, c, c->beta_sets[1]); w_samp(&w, c->samp); w_texs(&w, c->beta_t2, 2); w_stores(&w, c->beta_t1, 2); w_end(&w);
-            w_begin(&w, c, c->beta_sets[2]); w_samp(&w, c->samp); w_texs(&w, c->beta_t1, 2); w_stores(&w, c->beta_t2, 2); w_end(&w);
-            w_begin(&w, c, c->beta_sets[3]); w_ubo(&w, ubo_get(c, flow_scale, 0.5f, 0, 0)); w_samp(&w, c->samp); w_texs(&w, c->beta_t2, 2); w_stores(&w, c->beta_out, BETA_OUTPUTS); w_end(&w);
-        }
-    }
-
-    // Gamma (LsfgGamma, coarsest level first) and delta (LsfgDelta, the three finest)
-    PASS(&c->gamma_pass[0], 280, {1, S_UBO}, {2, S_SMP}, {5, S_TEX}, {3, S_STO});
-    PASS(&c->gamma_pass[1], 282, {1, S_SMP}, {3, S_TEX}, {2, S_STO});
-    PASS(&c->gamma_pass[2], 283, {1, S_SMP}, {2, S_TEX}, {2, S_STO});
-    PASS(&c->gamma_pass[3], 284, {1, S_SMP}, {2, S_TEX}, {2, S_STO});
-    PASS(&c->gamma_pass[4], 285, {1, S_UBO}, {2, S_SMP}, {4, S_TEX}, {1, S_STO});
-    PASS(&c->delta_pass[0], 280, {1, S_UBO}, {2, S_SMP}, {5, S_TEX}, {3, S_STO});
-    PASS(&c->delta_pass[1], 286, {1, S_SMP}, {3, S_TEX}, {2, S_STO});
-    PASS(&c->delta_pass[2], 287, {1, S_SMP}, {2, S_TEX}, {2, S_STO});
-    PASS(&c->delta_pass[3], 288, {1, S_SMP}, {2, S_TEX}, {2, S_STO});
-    PASS(&c->delta_pass[4], 289, {1, S_UBO}, {2, S_SMP}, {4, S_TEX}, {1, S_STO});
-    PASS(&c->delta_pass[5], 281, {1, S_UBO}, {2, S_SMP}, {6, S_TEX}, {1, S_STO});
-    for (int i = 6; i < DELTA_STAGES - 1; i++) PASS(&c->delta_pass[i], 294 + (uint32_t)(i - 6), {1, S_SMP}, {1, S_TEX}, {1, S_STO});
-    PASS(&c->delta_pass[9], 297, {1, S_UBO}, {2, S_SMP}, {2, S_TEX}, {1, S_STO});
-    for (int i = 0; i < MIPS && !c->bad; i++) {
-        int level = MIPS - 1 - i;
-        limg *(*in)[2] = c->alpha[level].out;
-        limg *flow = c->beta_out[level < BETA_OUTPUTS - 1 ? level : BETA_OUTPUTS - 1];
-        limg *prev = i == 0 ? NULL : c->gamma[i - 1].out;
-        __typeof__(c->gamma[0]) *g = &c->gamma[i];
-        VkExtent2D e = in[0][0]->ext;
-        for (int k = 0; k < 3; k++) g->t1[k] = img_new(c, e, LSFG_FORMAT);
-        for (int k = 0; k < 2; k++) g->t2[k] = img_new(c, e, LSFG_FORMAT);
-        g->out = img_new(c, e, LSFG_MOTION_FORMAT);
-        for (int s = 0; s < LSFG_GENERATION_SLOTS && !c->bad; s++) {
-            VkDeviceSize ub = ubo_get(c, flow_scale, slot_timestamp((size_t)s), prev == NULL, 0);
-            for (int h = 0; h < HIST; h++) g->g[s].first[h] = set_new(c, &c->gamma_pass[0]);
-            for (int k = 0; k < GAMMA_STAGES - 1; k++) g->g[s].sets[k] = set_new(c, &c->gamma_pass[k + 1]);
-            if (c->bad) break;
-            for (int h = 0; h < HIST; h++) {
-                w_begin(&w, c, g->g[s].first[h]); w_ubo(&w, ub); w_samp(&w, c->samp_border); w_samp(&w, c->samp_edge);
-                w_texs(&w, in[(h + 2) % HIST], 2); w_texs(&w, in[h % HIST], 2); w_tex(&w, prev); w_stores(&w, g->t1, 3); w_end(&w);
-            }
-            w_begin(&w, c, g->g[s].sets[0]); w_samp(&w, c->samp); w_texs(&w, g->t1, 3); w_stores(&w, g->t2, 2); w_end(&w);
-            w_begin(&w, c, g->g[s].sets[1]); w_samp(&w, c->samp); w_texs(&w, g->t2, 2); w_store(&w, g->t1[0]); w_store(&w, g->t1[1]); w_end(&w);
-            w_begin(&w, c, g->g[s].sets[2]); w_samp(&w, c->samp); w_tex(&w, g->t1[0]); w_tex(&w, g->t1[1]); w_stores(&w, g->t2, 2); w_end(&w);
-            w_begin(&w, c, g->g[s].sets[3]); w_ubo(&w, ub); w_samp(&w, c->samp); w_samp(&w, c->samp_edge); w_texs(&w, g->t2, 2); w_tex(&w, prev); w_tex(&w, flow); w_store(&w, g->out); w_end(&w);
-        }
-        if (i < FIRST_DELTA_LEVEL || c->bad) continue;
-        int di = i - FIRST_DELTA_LEVEL;
-        __typeof__(c->delta[0]) *d = &c->delta[di];
-        limg *pg = i == FIRST_DELTA_LEVEL ? NULL : c->gamma[i - 1].out;
-        limg *p1 = i == FIRST_DELTA_LEVEL ? NULL : c->delta[di - 1].out1, *p2 = i == FIRST_DELTA_LEVEL ? NULL : c->delta[di - 1].out2;
-        limg *dflow = c->beta_out[level];
-        for (int k = 0; k < 3; k++) d->t1[k] = img_new(c, e, LSFG_FORMAT);
-        for (int k = 0; k < 2; k++) d->t2[k] = img_new(c, e, LSFG_FORMAT);
-        d->out1 = img_new(c, e, LSFG_MOTION_FORMAT); d->out2 = img_new(c, e, LSFG_MOTION_FORMAT);
-        for (int s = 0; s < LSFG_GENERATION_SLOTS && !c->bad; s++) {
-            VkDeviceSize ub = ubo_get(c, flow_scale, slot_timestamp((size_t)s), 0, pg == NULL);
-            for (int h = 0; h < HIST; h++) { d->g[s].first[h] = set_new(c, &c->delta_pass[0]); d->g[s].sixth[h] = set_new(c, &c->delta_pass[5]); }
-            for (int k = 0; k < 4; k++) d->g[s].sets[k] = set_new(c, &c->delta_pass[k + 1]);
-            for (int k = 4; k < DELTA_STAGES - 2; k++) d->g[s].sets[k] = set_new(c, &c->delta_pass[k + 2]);
-            if (c->bad) break;
-            for (int h = 0; h < HIST; h++) {
-                w_begin(&w, c, d->g[s].first[h]); w_ubo(&w, ub); w_samp(&w, c->samp_border); w_samp(&w, c->samp_edge);
-                w_texs(&w, in[(h + 2) % HIST], 2); w_texs(&w, in[h % HIST], 2); w_tex(&w, pg); w_stores(&w, d->t1, 3); w_end(&w);
-                w_begin(&w, c, d->g[s].sixth[h]); w_ubo(&w, ub); w_samp(&w, c->samp_border); w_samp(&w, c->samp_edge);
-                w_texs(&w, in[(h + 2) % HIST], 2); w_texs(&w, in[h % HIST], 2); w_tex(&w, pg); w_tex(&w, p1); w_store(&w, d->t2[0]); w_end(&w);
-            }
-            w_begin(&w, c, d->g[s].sets[0]); w_samp(&w, c->samp); w_texs(&w, d->t1, 3); w_stores(&w, d->t2, 2); w_end(&w);
-            w_begin(&w, c, d->g[s].sets[1]); w_samp(&w, c->samp); w_texs(&w, d->t2, 2); w_store(&w, d->t1[0]); w_store(&w, d->t1[1]); w_end(&w);
-            w_begin(&w, c, d->g[s].sets[2]); w_samp(&w, c->samp); w_tex(&w, d->t1[0]); w_tex(&w, d->t1[1]); w_stores(&w, d->t2, 2); w_end(&w);
-            w_begin(&w, c, d->g[s].sets[3]); w_ubo(&w, ub); w_samp(&w, c->samp); w_samp(&w, c->samp_edge); w_texs(&w, d->t2, 2); w_tex(&w, pg); w_tex(&w, dflow); w_store(&w, d->out1); w_end(&w);
-            w_begin(&w, c, d->g[s].sets[4]); w_samp(&w, c->samp); w_tex(&w, d->t2[0]); w_store(&w, d->t1[0]); w_end(&w);
-            w_begin(&w, c, d->g[s].sets[5]); w_samp(&w, c->samp); w_tex(&w, d->t1[0]); w_store(&w, d->t2[0]); w_end(&w);
-            w_begin(&w, c, d->g[s].sets[6]); w_samp(&w, c->samp); w_tex(&w, d->t2[0]); w_store(&w, d->t1[0]); w_end(&w);
-            w_begin(&w, c, d->g[s].sets[7]); w_ubo(&w, ub); w_samp(&w, c->samp); w_samp(&w, c->samp_edge); w_tex(&w, d->t1[0]); w_tex(&w, p2); w_store(&w, d->out2); w_end(&w);
-        }
-    }
-
-    // Generate (LsfgGenerate): for each slot and output, two sets (which input is the previous frame)
-    PASS(&c->gen_pass, LSFG_SH_GENERATE, {1, S_UBO}, {2, S_SMP}, {5, S_TEX}, {1, S_STO});
-    c->out_ext = ext;
-    for (int s = 0; s < LSFG_GENERATION_SLOTS && !c->bad; s++) {
-        VkDeviceSize ub = ubo_get(c, flow_scale, slot_timestamp((size_t)s), 0, 0);
-        for (int t = 0; t < LSFG_MAX_GENERATIONS; t++) for (int k = 0; k < 2 && !c->bad; k++) {
-            c->gen_sets[s][t][k] = set_new(c, &c->gen_pass);
-            if (c->bad) break;
-            w_begin(&w, c, c->gen_sets[s][t][k]); w_ubo(&w, ub); w_samp(&w, c->samp); w_samp(&w, c->samp_edge);
-            w_tex(&w, c->frames[1 - k]); w_tex(&w, c->frames[k]); w_tex(&w, c->gamma[MIPS - 1].out); w_tex(&w, c->delta[DELTA_N - 1].out1); w_tex(&w, c->delta[DELTA_N - 1].out2);
-            w_view(&w, out_views[t]); w_end(&w);
-        }
-    }
-
-    // Every image in GENERAL layout, once (the outputs too)
-    if (!c->bad) {
-        VkCommandPoolCreateInfo cpi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = V.qf};
-        VkCommandBuffer cb = VK_NULL_HANDLE;
-        VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
-        r = vk.vkCreateCommandPool(V.dev, &cpi, NULL, &c->cpool);
-        cai.commandPool = c->cpool;
-        if (!r) r = vk.vkAllocateCommandBuffers(V.dev, &cai, &cb);
-        VkCommandBufferBeginInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-        if (!r) r = vk.vkBeginCommandBuffer(cb, &cbi);
-        if (!r) {
-            for (int i = 0; i < c->nimg; i++) vka_img_barrier(cb, c->imgs[i].img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-            for (int t = 0; t < LSFG_MAX_GENERATIONS; t++) vka_img_barrier(cb, outs[t], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-            r = vk.vkEndCommandBuffer(cb);
-        }
-        VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
-        if (!r) { pthread_mutex_lock(&V.qmu); r = vk.vkQueueSubmit(V.q, 1, &si, VK_NULL_HANDLE); pthread_mutex_unlock(&V.qmu); if (!r && !vka_queue_idle()) r = VK_TIMEOUT; }   // (vka_queue_idle: a CPU wait, so a gate holding the queue opens)
-        if (r) { VRED("lsfg: layout setup: %d", r); c->bad = 1; }
-    }
+    for (int i = 0; i < LSFG_MAX_GENERATIONS; i++) { c->targets[i] = outs[i]; c->target_views[i] = out_views[i]; }
+    create_layout_and_pipelines(c, mods);
+    create_images(c, ext, flow_scale);
+    create_constants(c, flow_scale);
+    create_samplers(c);
+    create_sets(c);
     if (c->bad) { lsfg_chain_free(c); return NULL; }
-    VLOG("lsfg: chain %ux%u, flow %ux%u (scale %.2f): %d images, %d constant blocks", ext.width, ext.height, c->flow_ext.width, c->flow_ext.height, flow_scale, c->nimg, c->nubo);
+    VLOG("lsfg: chain %ux%u, flow %ux%u (scale %.2f): %d images", c->frames->extent.width, c->frames->extent.height,
+         c->flow_mips[0]->extent.width, c->flow_mips[0]->extent.height, flow_scale, c->nimg);
     return c;
 }
 
-static void pass_free(lpass *p) {
-    if (p->pipe) lk.vkDestroyPipeline(V.dev, p->pipe, NULL);
-    if (p->pl) lk.vkDestroyPipelineLayout(V.dev, p->pl, NULL);
-    if (p->dsl) lk.vkDestroyDescriptorSetLayout(V.dev, p->dsl, NULL);
-}
 void lsfg_chain_free(lsfg_chain *c) {
     if (!c) return;
     for (int i = 0; i < c->nimg; i++) {
-        if (c->imgs[i].view) vk.vkDestroyImageView(V.dev, c->imgs[i].view, NULL);
-        if (c->imgs[i].img) vk.vkDestroyImage(V.dev, c->imgs[i].img, NULL);
-        if (c->imgs[i].mem) vk.vkFreeMemory(V.dev, c->imgs[i].mem, NULL);
+        limg *im = &c->images[i];
+        for (uint32_t layer = 0; layer < im->layers && layer < MAX_LAYERS; layer++) {
+            if (im->layer_views[layer]) vk.vkDestroyImageView(V.dev, im->layer_views[layer], NULL);
+        }
+        if (im->view) vk.vkDestroyImageView(V.dev, im->view, NULL);
+        if (im->image) vk.vkDestroyImage(V.dev, im->image, NULL);
+        if (im->memory) vk.vkFreeMemory(V.dev, im->memory, NULL);
     }
-    pass_free(&c->mip_pass); pass_free(&c->gen_pass);
-    for (int i = 0; i < ALPHA_STAGES; i++) pass_free(&c->alpha_pass[i]);
-    for (int i = 0; i < BETA_STAGES; i++) pass_free(&c->beta_pass[i]);
-    for (int i = 0; i < GAMMA_STAGES; i++) pass_free(&c->gamma_pass[i]);
-    for (int i = 0; i < DELTA_STAGES; i++) pass_free(&c->delta_pass[i]);
-    if (c->pool) lk.vkDestroyDescriptorPool(V.dev, c->pool, NULL);
-    if (c->cpool) lk.vkDestroyCommandPool(V.dev, c->cpool, NULL);
-    if (c->samp) vk.vkDestroySampler(V.dev, c->samp, NULL);
-    if (c->samp_border) vk.vkDestroySampler(V.dev, c->samp_border, NULL);
-    if (c->samp_edge) vk.vkDestroySampler(V.dev, c->samp_edge, NULL);
-    if (c->ubuf) vk.vkDestroyBuffer(V.dev, c->ubuf, NULL);
-    if (c->umem) vk.vkFreeMemory(V.dev, c->umem, NULL);
+    for (int i = 0; i < GAMMA_STAGES; i++) if (c->pipe_gamma[i]) vk.vkDestroyPipeline(V.dev, c->pipe_gamma[i], NULL);
+    for (int i = 0; i < DELTA_MOTION_STAGES; i++) if (c->pipe_delta_motion[i]) vk.vkDestroyPipeline(V.dev, c->pipe_delta_motion[i], NULL);
+    for (int i = 0; i < ALPHA_STAGES; i++) if (c->pipe_alpha[i]) vk.vkDestroyPipeline(V.dev, c->pipe_alpha[i], NULL);
+    for (int i = 0; i < DELTA_DETAIL_STAGES; i++) if (c->pipe_delta_detail[i]) vk.vkDestroyPipeline(V.dev, c->pipe_delta_detail[i], NULL);
+    for (int i = 0; i < BETA_STAGES; i++) if (c->pipe_beta[i]) vk.vkDestroyPipeline(V.dev, c->pipe_beta[i], NULL);
+    if (c->pipe_mipmaps) vk.vkDestroyPipeline(V.dev, c->pipe_mipmaps, NULL);
+    if (c->pipe_generate) vk.vkDestroyPipeline(V.dev, c->pipe_generate, NULL);
+    if (c->pipeline_layout) vk.vkDestroyPipelineLayout(V.dev, c->pipeline_layout, NULL);
+    if (c->pool) vk.vkDestroyDescriptorPool(V.dev, c->pool, NULL);
+    if (c->set_layout) vk.vkDestroyDescriptorSetLayout(V.dev, c->set_layout, NULL);
+    for (int i = 0; i < 3; i++) if (c->samplers[i]) vk.vkDestroySampler(V.dev, c->samplers[i], NULL);
+    if (c->constants_buf) vk.vkDestroyBuffer(V.dev, c->constants_buf, NULL);
+    if (c->constants_mem) vk.vkFreeMemory(V.dev, c->constants_mem, NULL);
     free(c);
 }
 
-VkImage lsfg_chain_input(lsfg_chain *c, uint64_t count) { return c->frames[count % 2]->img; }
+// Eden's ComputeBarrier: one compute pass's writes before the next pass reads or overwrites them.
+static void compute_barrier(VkCommandBuffer cb) {
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+}
+
+static void chain_bind(const lsfg_chain *c, VkCommandBuffer cb, size_t set, size_t slot, uint64_t frame_count) {
+    const uint32_t offset = (uint32_t)constants_offset(slot, frame_count);
+    vk.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipeline_layout, 0, 1, &c->sets[set], 1, &offset);
+}
+
+static void chain_dispatch(const lsfg_chain *c, VkCommandBuffer cb, VkPipeline pipe, size_t iteration, VkExtent2D extent, uint32_t tile) {
+    vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    const lpush push = {.first_iteration = iteration == 0 ? 1u : 0u, .iteration = (uint32_t)iteration};
+    vk.vkCmdPushConstants(cb, c->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t)sizeof push, &push);
+    vk.vkCmdDispatch(cb, group_count(extent.width, tile), group_count(extent.height, tile), 1);
+}
+
+// Once, before the first copy into the input: every chain image from UNDEFINED to GENERAL. Targets are not touched here: each generation transitions
+// its own target in lsfg_chain_generate. (TRANSFER is in the destination scope for Peanuts' copy/blit into frames.)
+void lsfg_chain_prepare(lsfg_chain *c, VkCommandBuffer cb) {
+    if (!c || c->prepared) return;
+    c->prepared = 1;
+    VkImageMemoryBarrier barriers[MAX_IMAGES];
+    uint32_t n = 0;
+    for (int i = 0; i < c->nimg; i++) {
+        VkImageMemoryBarrier *b = &barriers[n++];
+        memset(b, 0, sizeof *b);
+        b->sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b->srcAccessMask = 0;
+        b->dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        b->oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b->newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b->srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b->dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b->image = c->images[i].image;
+        b->subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        b->subresourceRange.baseMipLevel = 0;
+        b->subresourceRange.levelCount = 1;
+        b->subresourceRange.baseArrayLayer = 0;
+        b->subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
+    }
+    if (!n) return;
+    vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, n, barriers);
+}
+
+VkImage lsfg_chain_input(lsfg_chain *c, uint64_t count, uint32_t *layer) {
+    if (layer) *layer = (uint32_t)(count % 2);
+    return c ? c->frames->image : VK_NULL_HANDLE;
+}
+
+// Eden's VisitDebugImages: 34 images (in0, flow_mip0..6, alpha0..6, beta0..5, motion0..6, delta_motion0..2, delta_detail0..2), layer 0.
 int lsfg_chain_debug_images(lsfg_chain *c, lsfg_dbg_img *out, int max) {
-    const limg *l[7] = {c->frames[0], c->frames[1], c->mip[0], c->gamma[0].out, c->gamma[MIPS - 1].out, c->delta[DELTA_N - 1].out1, c->delta[DELTA_N - 1].out2};
-    static const char *nm[7] = {"in0", "in1", "flow_mip0", "gamma_coarse", "gamma_fine", "delta_out1", "delta_out2"};
+    static const char *const flow_names[MIPS] = {"flow_mip0", "flow_mip1", "flow_mip2", "flow_mip3", "flow_mip4", "flow_mip5", "flow_mip6"};
+    static const char *const alpha_names[MIPS] = {"alpha0", "alpha1", "alpha2", "alpha3", "alpha4", "alpha5", "alpha6"};
+    static const char *const beta_names[BETA_OUTPUTS] = {"beta0", "beta1", "beta2", "beta3", "beta4", "beta5"};
+    static const char *const motion_names[MIPS] = {"motion0", "motion1", "motion2", "motion3", "motion4", "motion5", "motion6"};
+    static const char *const delta_motion_names[DELTA_N] = {"delta_motion0", "delta_motion1", "delta_motion2"};
+    static const char *const delta_detail_names[DELTA_N] = {"delta_detail0", "delta_detail1", "delta_detail2"};
+    if (!c || !out || max <= 0) return 0;
     int n = 0;
-    for (int i = 0; i < 7 && n < max; i++) if (l[i]) out[n++] = (lsfg_dbg_img){l[i]->img, l[i]->ext, l[i]->fmt, nm[i]};
+#define DBG_ADD(im, name) do { if (n < max && (im)) out[n++] = (lsfg_dbg_img){(im)->image, (im)->extent, (im)->format, (name), 0}; } while (0)
+    DBG_ADD(c->frames, "in0");
+    for (int i = 0; i < MIPS; i++) DBG_ADD(c->flow_mips[i], flow_names[i]);
+    for (int i = 0; i < MIPS; i++) DBG_ADD(c->history[i], alpha_names[i]);
+    for (int i = 0; i < BETA_OUTPUTS; i++) DBG_ADD(c->beta_output[i], beta_names[i]);
+    for (int i = 0; i < MIPS; i++) DBG_ADD(c->motion[i], motion_names[i]);
+    for (int i = 0; i < DELTA_N; i++) DBG_ADD(c->delta_motion[i], delta_motion_names[i]);
+    for (int i = 0; i < DELTA_N; i++) DBG_ADD(c->delta_detail[i], delta_detail_names[i]);
+#undef DBG_ADD
     return n;
 }
 
-// LsfgChain::DispatchShared: mipmaps of the new frame, the 4 alpha stages at every level, beta
+// Eden's LsfgChain::DispatchShared: mipmaps of the new frame, the 4 alpha stages at every level, beta.
 void lsfg_chain_shared(lsfg_chain *c, VkCommandBuffer cb, uint64_t count) {
-    barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-    run(cb, &c->mip_pass, c->mip_sets[count % 2], groups(c->flow_ext.width, 6), groups(c->flow_ext.height, 6));
-    for (int s = 0; s < ALPHA_STAGES; s++) {
-        cbar(cb);
-        vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->alpha_pass[s].pipe);
-        for (int l = 0; l < MIPS; l++) {
-            VkExtent2D e = s < 2 ? c->alpha[l].t1->ext : c->alpha[l].t3[0]->ext;
-            VkDescriptorSet set = s < ALPHA_STAGES - 1 ? c->alpha[l].sets[s] : c->alpha[l].last[count % HIST];
-            vk.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->alpha_pass[s].pl, 0, 1, &set, 0, NULL);
-            vk.vkCmdDispatch(cb, groups(e.width, 3), groups(e.height, 3), 1);
+    if (!c) return;
+    chain_bind(c, cb, 0, 0, count);
+    // Peanuts copied/blitted the game frame into frames (transfer) before this: make that write visible to MIPMAPS, and the previous compute writes
+    // visible as Eden's first ComputeBarrier does.
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    chain_dispatch(c, cb, c->pipe_mipmaps, 0, c->flow_mips[0]->extent, MIPMAP_TILE);
+
+    for (size_t stage = 0; stage < ALPHA_STAGES; stage++) {
+        compute_barrier(cb);
+        limg *const *outputs = stage < 2 ? c->alpha_first : c->history;
+        for (size_t i = 0; i < MIPS; i++) {
+            chain_dispatch(c, cb, c->pipe_alpha[stage], i, outputs[i]->extent, NETWORK_TILE);
         }
     }
-    VkExtent2D e = c->beta_t1[0]->ext; uint32_t gx = groups(e.width, 3), gy = groups(e.height, 3);
-    cbar(cb); run(cb, &c->beta_pass[0], c->beta_first[count % HIST], gx, gy);
-    for (int s = 1; s < BETA_STAGES - 1; s++) { cbar(cb); run(cb, &c->beta_pass[s], c->beta_sets[s - 1], gx, gy); }
-    cbar(cb); run(cb, &c->beta_pass[4], c->beta_sets[3], groups(e.width, 5), groups(e.height, 5));
+
+    for (size_t stage = 0; stage < BETA_STAGES; stage++) {
+        compute_barrier(cb);
+        const int last = stage + 1 == BETA_STAGES;
+        chain_dispatch(c, cb, c->pipe_beta[stage], 0, c->beta_first[0]->extent, last ? BETA_OUTPUT_TILE : NETWORK_TILE);
+    }
 }
 
-// LsfgChain::DispatchGeneration: gamma at each level (delta at the finest three) for the generation's slot, then generate into its output
+// Eden's LsfgChain::DispatchGeneration: gamma at each level (delta at the finest three) for the generation's slot, then generate into its target.
 void lsfg_chain_generate(lsfg_chain *c, VkCommandBuffer cb, uint64_t count, size_t ngen, size_t gen) {
-    size_t slot = gen_slot(ngen, gen); int h = (int)(count % HIST);
-    for (int i = 0; i < MIPS; i++) {
-        __typeof__(c->gamma[0]) *g = &c->gamma[i];
-        VkExtent2D e = g->t1[0]->ext; uint32_t gx = groups(e.width, 3), gy = groups(e.height, 3);
-        cbar(cb); run(cb, &c->gamma_pass[0], g->g[slot].first[h], gx, gy);
-        for (int k = 1; k < GAMMA_STAGES; k++) { cbar(cb); run(cb, &c->gamma_pass[k], g->g[slot].sets[k - 1], gx, gy); }
-        if (i < FIRST_DELTA_LEVEL) continue;
-        __typeof__(c->delta[0]) *d = &c->delta[i - FIRST_DELTA_LEVEL];
-        cbar(cb); run(cb, &c->delta_pass[0], d->g[slot].first[h], gx, gy);
-        for (int k = 1; k <= 4; k++) { cbar(cb); run(cb, &c->delta_pass[k], d->g[slot].sets[k - 1], gx, gy); }
-        cbar(cb); run(cb, &c->delta_pass[5], d->g[slot].sixth[h], gx, gy);
-        for (int k = 6; k < DELTA_STAGES; k++) { cbar(cb); run(cb, &c->delta_pass[k], d->g[slot].sets[k - 2], gx, gy); }
+    if (!c || gen >= LSFG_MAX_GENERATIONS || ngen > LSFG_MAX_GENERATIONS || gen >= ngen) return;
+    const size_t slot = generation_slot(ngen, gen);
+    chain_bind(c, cb, gen, slot, count);
+
+    for (size_t wave = 0; wave < GENERATION_WAVES; wave++) {
+        const size_t level = wave / GAMMA_STAGES;
+        const size_t stage = wave % GAMMA_STAGES;
+        const VkExtent2D extent = c->history[level]->extent;
+        compute_barrier(cb);
+        chain_dispatch(c, cb, c->pipe_gamma[stage], level, extent, NETWORK_TILE);
+        if (level >= FIRST_DELTA_LEVEL) {
+            const size_t delta = level - FIRST_DELTA_LEVEL;
+            chain_dispatch(c, cb, c->pipe_delta_motion[stage], delta, extent, NETWORK_TILE);
+            chain_dispatch(c, cb, c->pipe_delta_detail[stage], delta, extent, NETWORK_TILE);
+        }
     }
-    cbar(cb);
-    run(cb, &c->gen_pass, c->gen_sets[slot][gen][count % 2], groups(c->out_ext.width, 4), groups(c->out_ext.height, 4));
+
+    compute_barrier(cb);
+    VkImageMemoryBarrier target_barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    target_barrier.srcAccessMask = 0;
+    target_barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    target_barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    target_barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    target_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    target_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    target_barrier.image = c->targets[gen];
+    target_barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    target_barrier.subresourceRange.baseMipLevel = 0;
+    target_barrier.subresourceRange.levelCount = 1;
+    target_barrier.subresourceRange.baseArrayLayer = 0;
+    target_barrier.subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
+    vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &target_barrier);
+    chain_dispatch(c, cb, c->pipe_generate, 0, c->frames->extent, GENERATE_TILE);
+    // Eden's COMPUTE -> FRAGMENT target barrier for its present; Peanuts' present samples the output in a fragment shader after the full barrier at the end of
+    // vka_framegen.c's command buffer and the submission's timeline wait, and fg_dump waits on the submission's fence.
+    target_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    target_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    target_barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    target_barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &target_barrier);
 }

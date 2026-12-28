@@ -1,4 +1,4 @@
-// ZeroFG as a frame generation backend (vka_fg_backend.h): no Lossless.dll, ZeroFG ships its own shaders. Built when CMake has NX_ZEROFG; it rides on the LSFG path's
+// ZeroFG as a frame generation backend (vka_fg_backend.h): no lsfg-vk.dll, ZeroFG ships its own shaders. Built when CMake has NX_ZEROFG; it rides on the LSFG path's
 // pacing, so it needs NX_LSFG too. ZeroFG only records into the command buffer it is given (zerofg/zerofg_c.h): vka_framegen.c keeps the copy, slots, submit and present.
 #include "vka.h"
 #include <stdio.h>
@@ -70,7 +70,7 @@ static int zfg_build(VkExtent2D e, int flow, vka_img *const outs[LSFG_MAX_GENERA
     return 1;
 }
 
-static VkImage zfg_input(uint64_t count) { return Z.zin[vka_fg_zfg_ring(count)]->img; }
+static VkImage zfg_input(uint64_t count, uint32_t *layer) { if (layer) *layer = 0; return Z.zin[vka_fg_zfg_ring(count)]->img; }
 
 static size_t zfg_record(VkCommandBuffer cb, unsigned k, uint64_t count, int warm, size_t ng) {
     (void)warm;

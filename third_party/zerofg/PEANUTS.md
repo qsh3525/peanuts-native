@@ -1,4 +1,4 @@
-# ZeroFG (frame generation without Lossless.dll)
+# ZeroFG (frame generation without lsfg-vk.dll)
 
 - Upstream: <https://github.com/ZeroFGLabs/ZeroFG> (it moved there from `hy300leosquizz-ctrl/ZeroFG`), release 1.3.0, tag `v1.3.0` = commit
   `1e4b887c535d68d94051a9603026d04f60994e0b` (2026-12-11). Pin the tag: upstream `main` already removed `Mode::kZero` after it, so the next

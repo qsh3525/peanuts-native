@@ -25,8 +25,8 @@ public final class FrameGenChoiceJvmTest {
         // ---- the lists: ZeroFG only in a build that has it ----
         eq("[0, 1, 2]", Arrays.toString(FrameGenChoice.offered(true)));
         eq("[0, 2]", Arrays.toString(FrameGenChoice.offered(false)));
-        eq("[Off, ZeroFG (built in), LSFG (needs your Lossless.dll)]", Arrays.toString(FrameGenChoice.labels(true)));
-        eq("[Off, LSFG (needs your Lossless.dll)]", Arrays.toString(FrameGenChoice.labels(false)));
+        eq("[Off, ZeroFG (built in), LSFG (needs your lsfg-vk.dll)]", Arrays.toString(FrameGenChoice.labels(true)));
+        eq("[Off, LSFG (needs your lsfg-vk.dll)]", Arrays.toString(FrameGenChoice.labels(false)));
         eq(2, FrameGenChoice.index(FrameGenChoice.LSFG, true));
         eq(1, FrameGenChoice.index(FrameGenChoice.LSFG, false));
         eq(0, FrameGenChoice.index(FrameGenChoice.ZEROFG, false));

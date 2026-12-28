@@ -1,6 +1,6 @@
 // Frame generation backends (vka_framegen.c): what makes the generated frames between two game frames. vka_framegen.c keeps everything they share (settings, the
 // window texture's copy, pacing, command-buffer slots, the submit, the outputs the present shows) and asks a backend only to load, to be made for a size, for the
-// image a game frame is copied into, to record the generated frames, and to be freed. LSFG (Lossless Scaling's, lsfg/, needs the player's Lossless.dll) is one.
+// image a game frame is copied into, to record the generated frames, and to be freed. LSFG (Lossless Scaling's, lsfg/, needs the player's lsfg-vk.dll) is one.
 // The pure part (no Vulkan) is tested by engine/host/tests/t_android_fgbackend.c.
 #pragma once
 #include <stddef.h>
@@ -19,7 +19,7 @@ static inline int vka_fg_backend_ask(const char *e) {
 }
 
 // The backends to try, in order, into order[]; the first one that loads runs. built[b]: backend b is in this build. auto: LSFG first (it runs only when the
-// player's Lossless.dll loads), then ZeroFG. A backend asked for by name is the only one tried, so a player who asks for LSFG never gets ZeroFG behind their back.
+// player's lsfg-vk.dll loads), then ZeroFG. A backend asked for by name is the only one tried, so a player who asks for LSFG never gets ZeroFG behind their back.
 // Returns how many (0: nothing asked for is in this build)
 static inline int vka_fg_backend_order(int ask, const int built[VKA_FG_NBACKENDS], int order[VKA_FG_NBACKENDS]) {
     int n = 0;
@@ -72,10 +72,10 @@ typedef struct {
     const char *name;   // "lsfg", "zerofg": the log and the status line
     int slots;          // command-buffer slots it allows in flight (at most vka_framegen.c's NFG)
     int uses_flow;      // DM_LSFG_FLOW changes what it makes (a change rebuilds it)
-    int (*load)(char *why, int n);   // once: the device check (and Lossless.dll for LSFG). 0 = it cannot run here, why says it
+    int (*load)(char *why, int n);   // once: the device check (and lsfg-vk.dll for LSFG). 0 = it cannot run here, why says it
     int (*build)(VkExtent2D e, int flow, vka_img *const outs[LSFG_MAX_GENERATIONS], VkImageView views[LSFG_MAX_GENERATIONS]);   // made for frames of e
     void (*begin)(VkCommandBuffer cb);   // first in each frame's command buffer, before the copy into input (may be NULL)
-    VkImage (*input)(uint64_t count);   // the image (GENERAL layout) game frame count is copied into
+    VkImage (*input)(uint64_t count, uint32_t *layer);   // the image (GENERAL layout) and array layer game frame count is copied into
     // after that copy, in cb: up to ng generated frames between game frames count - 1 and count into outs[0..ng); returns how many it recorded. slot: the
     // command-buffer slot (0..slots), whose previous submission is complete
     size_t (*record)(VkCommandBuffer cb, unsigned slot, uint64_t count, int warm, size_t ng);
