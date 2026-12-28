@@ -7,6 +7,17 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      apk:
+        description: 'Also build the side-by-side A/B test APK'
+        type: boolean
+        default: false
+      app_id:
+        description: 'Package suffix for the A/B test APK (dev.nxnative.android.<suffix>)'
+        default: 'lsfg4'
+      games:
+        description: 'Comma-separated title IDs for the APK (empty: every game in app/gradle.properties)'
+        default: ''
 
 permissions:
   contents: read
@@ -109,3 +120,82 @@ jobs:
         env:
           PN_TABLES_REQUIRED: '1'   # pr_checks.sh fetches the large tables of both trees (scripts/tables.py)
         run: sh scripts/pr_checks.sh "origin/${{ github.base_ref }}"
+
+  # A side-by-side test APK (workflow_dispatch with apk=true): the real on-device packer (scripts/ondevice-stage.sh) and a package suffix
+  # (dev.nxnative.android.<app_id>) so it installs beside the player's app. The user supplies lsfg-vk.dll at run time; it is never in the APK.
+  apk:
+    name: Side-by-side A/B test APK
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.apk == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/28.2.13676358
+      APP_ID: ${{ github.event.inputs.app_id || 'lsfg4' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: .github/requirements/lint.txt
+      - name: Install the Python packages the build reads
+        run: python -m pip install -r .github/requirements/lint.txt
+      - name: The large tables
+        env:
+          PN_TABLES_REQUIRED: '1'
+        run: python scripts/tables.py get
+      - name: Rust's Android target
+        run: rustup target add aarch64-linux-android
+      - name: Tools for the packer stage
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh libdigest-sha-perl ninja-build
+      - name: Android SDK packages
+        run: |
+          sdkmanager="$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")"
+          yes | "$sdkmanager" --licenses > /dev/null || true
+          "$sdkmanager" --install "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > app/local.properties
+      - name: .NET 10 SDK for the translator
+        run: |
+          curl -sSL https://dot.net/v1/dotnet-install.sh -o "$RUNNER_TEMP/dotnet-install.sh"
+          bash "$RUNNER_TEMP/dotnet-install.sh" --channel 10.0 --install-dir "$HOME/.dotnet"
+          echo "$HOME/.dotnet" >> "$GITHUB_PATH"
+          echo "DOTNET_ROOT=$HOME/.dotnet" >> "$GITHUB_ENV"
+      - name: On-device packer stage
+        run: zsh scripts/ondevice-stage.sh "$RUNNER_TEMP/ondevice"
+      - name: Build the APK
+        env:
+          GAMES: ${{ github.event.inputs.games }}
+        run: |
+          args=(-PnxApp=peanuts "-PnxAppId=$APP_ID" "-PnxPackStage=$RUNNER_TEMP/ondevice/stage" --stacktrace)
+          if [ -n "${GAMES:-}" ]; then args+=("-PnxGames=$GAMES"); fi
+          cd app
+          ./gradlew --no-daemon "${args[@]}" apk
+      - name: Check and name the APK
+        run: |
+          built=app/out/nxnative-android-peanuts.apk
+          test -s "$built"
+          cp "$built" "app/out/peanuts-native-$APP_ID.apk"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$built" | grep -E '^package:'
+          python3 - "$built" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              dlls = [n for n in z.namelist() if n.lower().endswith(('.dll', '.exe'))]
+          print('DLL/EXE entries in APK:', dlls)
+          if dlls:
+              raise SystemExit('unexpected Windows binaries in APK')
+          PY
+          (cd app/out && sha256sum "peanuts-native-$APP_ID.apk" > SHA256SUMS.txt && cat SHA256SUMS.txt)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: peanuts-native-apk-${{ env.APP_ID }}
+          path: |
+            app/out/peanuts-native-${{ env.APP_ID }}.apk
+            app/out/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
